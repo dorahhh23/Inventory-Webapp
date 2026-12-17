@@ -64,10 +64,10 @@ class RLReplenishmentConfig:
     max_val_skus: int = 250
 
     inventory_cost_weight: float = 2.0
-    lost_sales_weight: float = 0.25
-    lost_sales_fixed_penalty: float = 0.05
+    lost_sales_weight: float = 0.0
+    lost_sales_fixed_penalty: float = 0.0
     lambda_normal_init: float = 0.2
-    lambda_important_init: float = 0.5
+    lambda_important_init: float = 0.8
     lambda_lr: float = 0.5
     lambda_max: float = 20.0
     fr_violation_tolerance_normal: float = 0.0
@@ -1294,6 +1294,9 @@ def action_to_scenario_new_orders(
 
 
 class ScenarioActorCritic(nn.Module):
+    """Decoupled Actor and Critic networks so large value-function MSE gradients
+    never starve or corrupt the Actor policy gradients."""
+
     def __init__(
         self,
         seq_channels: int,
@@ -1308,66 +1311,123 @@ class ScenarioActorCritic(nn.Module):
         self.action_dim = action_dim
         self.max_demand_multiplier = float(max_demand_multiplier)
 
-        if seq_encoder == "cnn":
-            self.seq_net = nn.Sequential(
-                nn.Conv1d(seq_channels, 32, kernel_size=3, padding=1),
-                nn.ReLU(),
-                nn.Conv1d(32, 64, kernel_size=3, padding=2, dilation=2),
-                nn.ReLU(),
-                nn.Conv1d(64, 64, kernel_size=3, padding=1),
-                nn.ReLU(),
-            )
-            seq_out_dim = 128
-        elif seq_encoder == "gru":
-            self.gru = nn.GRU(
-                input_size=seq_channels,
-                hidden_size=64,
-                num_layers=1,
-                batch_first=True,
-            )
-            seq_out_dim = 64
-        else:
+        def _make_seq_encoder() -> Tuple[nn.Module, int]:
+            if seq_encoder == "cnn":
+                net = nn.Sequential(
+                    nn.Conv1d(seq_channels, 32, kernel_size=3, padding=1),
+                    nn.ReLU(),
+                    nn.Conv1d(32, 64, kernel_size=3, padding=2, dilation=2),
+                    nn.ReLU(),
+                    nn.Conv1d(64, 64, kernel_size=3, padding=1),
+                    nn.ReLU(),
+                )
+                return net, 128
+            elif seq_encoder == "gru":
+                net = nn.GRU(
+                    input_size=seq_channels,
+                    hidden_size=64,
+                    num_layers=1,
+                    batch_first=True,
+                )
+                return net, 64
             raise ValueError(f"Unknown seq_encoder: {seq_encoder}")
 
-        self.curr_net = nn.Sequential(
+        # Separate Actor branch
+        self.actor_seq_net, seq_out_dim = _make_seq_encoder()
+        self.actor_curr_net = nn.Sequential(
             nn.Linear(curr_dim, 64),
             nn.ReLU(),
             nn.Linear(64, 64),
             nn.ReLU(),
         )
-        self.fusion = nn.Sequential(
+        self.actor_fusion = nn.Sequential(
             nn.Linear(seq_out_dim + 64, hidden_dim),
             nn.ReLU(),
             nn.Linear(hidden_dim, hidden_dim),
             nn.ReLU(),
         )
-        self.actor_mean = nn.Linear(hidden_dim, action_dim)
         init_bias = -math.log(max(self.max_demand_multiplier - 1.0, 1e-6))
-        nn.init.zeros_(self.actor_mean.weight)
-        nn.init.constant_(self.actor_mean.bias, init_bias)
-
+        self.actor_mean_normal = nn.Linear(hidden_dim, action_dim)
+        self.actor_mean_important = nn.Linear(hidden_dim, action_dim)
+        for head in (self.actor_mean_normal, self.actor_mean_important):
+            nn.init.zeros_(head.weight)
+            nn.init.constant_(head.bias, init_bias)
         self.actor_log_std = nn.Parameter(torch.full((action_dim,), -1.0))
+
+        # Separate Critic branch
+        self.critic_seq_net, _ = _make_seq_encoder()
+        self.critic_curr_net = nn.Sequential(
+            nn.Linear(curr_dim, 64),
+            nn.ReLU(),
+            nn.Linear(64, 64),
+            nn.ReLU(),
+        )
+        self.critic_fusion = nn.Sequential(
+            nn.Linear(seq_out_dim + 64, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.ReLU(),
+        )
         self.critic_head = nn.Linear(hidden_dim, 1)
 
-    def _encode(self, seq_x: torch.Tensor, curr_x: torch.Tensor) -> torch.Tensor:
+    def actor_parameters(self) -> List[nn.Parameter]:
+        params: List[nn.Parameter] = [self.actor_log_std]
+        for mod in (
+            self.actor_seq_net,
+            self.actor_curr_net,
+            self.actor_fusion,
+            self.actor_mean_normal,
+            self.actor_mean_important,
+        ):
+            params.extend(mod.parameters())
+        return params
+
+    def critic_parameters(self) -> List[nn.Parameter]:
+        params: List[nn.Parameter] = []
+        for mod in (
+            self.critic_seq_net,
+            self.critic_curr_net,
+            self.critic_fusion,
+            self.critic_head,
+        ):
+            params.extend(mod.parameters())
+        return params
+
+    def _encode_branch(
+        self,
+        seq_net: nn.Module,
+        curr_net: nn.Module,
+        fusion: nn.Module,
+        seq_x: torch.Tensor,
+        curr_x: torch.Tensor,
+    ) -> torch.Tensor:
         if self.seq_encoder_type == "cnn":
-            h = self.seq_net(seq_x.transpose(1, 2))
+            h = seq_net(seq_x.transpose(1, 2))
             seq_emb = torch.cat([h.mean(dim=-1), h[:, :, -1]], dim=-1)
         else:
-            _, h_n = self.gru(seq_x)
+            _, h_n = seq_net(seq_x)
             seq_emb = h_n[-1]
-        curr_emb = self.curr_net(curr_x)
-        return self.fusion(torch.cat([seq_emb, curr_emb], dim=-1))
+        curr_emb = curr_net(curr_x)
+        return fusion(torch.cat([seq_emb, curr_emb], dim=-1))
 
     def forward(
         self, seq_x: torch.Tensor, curr_x: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        feat = self._encode(seq_x, curr_x)
-        # Soft-bound mean into [-4.5, 3.0] to prevent sigmoid gradient vanishing
-        raw_mean = self.actor_mean(feat)
+        actor_feat = self._encode_branch(
+            self.actor_seq_net, self.actor_curr_net, self.actor_fusion, seq_x, curr_x
+        )
+        critic_feat = self._encode_branch(
+            self.critic_seq_net, self.critic_curr_net, self.critic_fusion, seq_x, curr_x
+        )
+        is_imp = (curr_x[:, -4] > 0.5).unsqueeze(-1)
+        raw_mean = torch.where(
+            is_imp,
+            self.actor_mean_important(actor_feat),
+            self.actor_mean_normal(actor_feat),
+        )
         mean = -0.75 + 3.75 * torch.tanh((raw_mean + 0.75) / 3.75)
         log_std = torch.clamp(self.actor_log_std, -2.5, -0.5).expand_as(mean)
-        value = self.critic_head(feat).squeeze(-1)
+        value = self.critic_head(critic_feat).squeeze(-1)
         return mean, log_std, value
 
     def get_action_and_value(
@@ -1796,7 +1856,10 @@ def train_and_predict(
         seq_encoder=cfg.seq_encoder,
         max_demand_multiplier=cfg.max_demand_multiplier,
     ).to(device)
-    optimizer = torch.optim.Adam(policy.parameters(), lr=cfg.lr)
+    actor_params = policy.actor_parameters()
+    critic_params = policy.critic_parameters()
+    actor_optimizer = torch.optim.Adam(actor_params, lr=cfg.lr)
+    critic_optimizer = torch.optim.Adam(critic_params, lr=cfg.lr * 3.0)
 
     best_state_dict: Optional[Dict[str, torch.Tensor]] = None
     best_feasible_cap = float("inf")
@@ -1996,13 +2059,18 @@ def train_and_predict(
                     ent_mean = entropy.new_tensor(0.0)
                     approx_kl = log_ratio.new_tensor(0.0)
 
+                actor_loss = p_loss - cfg.entropy_coef * ent_mean
                 v_loss = F.mse_loss(new_val, ret_t[idx])
-                loss = p_loss + cfg.value_coef * v_loss - cfg.entropy_coef * ent_mean
 
-                optimizer.zero_grad()
-                loss.backward()
-                nn.utils.clip_grad_norm_(policy.parameters(), cfg.max_grad_norm)
-                optimizer.step()
+                actor_optimizer.zero_grad()
+                actor_loss.backward()
+                nn.utils.clip_grad_norm_(actor_params, cfg.max_grad_norm)
+                actor_optimizer.step()
+
+                critic_optimizer.zero_grad()
+                v_loss.backward()
+                nn.utils.clip_grad_norm_(critic_params, cfg.max_grad_norm)
+                critic_optimizer.step()
 
                 p_losses.append(float(p_loss.item()))
                 v_losses.append(float(v_loss.item()))
