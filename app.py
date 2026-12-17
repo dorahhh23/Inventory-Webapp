@@ -1517,23 +1517,23 @@ def render_rl_replenishment_page() -> None:
         v1.metric(
             f"普通物料 FR (目标≥{res.config.fr_target_normal:.0%})",
             f"{rl_fr_n:.2%}",
-            delta=f"公司 {co_fr_n:.2%} ({(rl_fr_n - co_fr_n):+.2%})",
+            delta=f"{(rl_fr_n - co_fr_n):+.2%} (公司 {co_fr_n:.2%})",
         )
         v2.metric(
             f"重要物料 PA FR (目标≥{res.config.fr_target_important:.0%})",
             f"{rl_fr_p:.2%}",
-            delta=f"公司 {co_fr_p:.2%} ({(rl_fr_p - co_fr_p):+.2%})",
+            delta=f"{(rl_fr_p - co_fr_p):+.2%} (公司 {co_fr_p:.2%})",
         )
         v3.metric(
             f"{res.config.valid_eval_weeks}周多余库存占资 (USD)",
             f"${rl_cap:,.0f}",
-            delta=None if pd.isna(cap_diff_pct) else f"相对公司 {cap_diff_pct:+.2%}",
+            delta=None if pd.isna(cap_diff_pct) else f"{cap_diff_pct:+.2%} (公司 ${co_cap:,.0f})",
             delta_color="inverse",
         )
         v4.metric(
             f"{res.config.valid_eval_weeks}周缺货件数 (Lost Sales)",
             f"{rl_ls:,.0f}",
-            delta=f"公司 {co_ls:,.0f} ({(rl_ls - co_ls):+,.0f})",
+            delta=f"{(rl_ls - co_ls):+,.0f} (公司 {co_ls:,.0f})",
             delta_color="inverse",
         )
 

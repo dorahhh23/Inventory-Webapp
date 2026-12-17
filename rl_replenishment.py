@@ -61,7 +61,7 @@ class RLReplenishmentConfig:
     initial_last_valid_fr: float = 1.0
 
     val_ratio: float = 0.20
-    max_val_skus: int = 150
+    max_val_skus: int = 250
 
     lost_sales_weight: float = 0.5
     lost_sales_fixed_penalty: float = 0.1
@@ -1418,8 +1418,15 @@ def _split_train_val(
     if not val_list:
         val_list = train_list[: min(len(train_list), max(1, int(round(len(train_list) * val_ratio))))]
     if len(val_list) > max_val_skus:
-        chosen = rng.choice(len(val_list), size=max_val_skus, replace=False)
-        val_list = [val_list[int(i)] for i in chosen]
+        # Keep ALL important (PA) validation SKUs so PA FR is low-variance,
+        # and subsample only the normal validation bucket to fit max_val_skus.
+        val_imp = [r for r in val_list if r.is_important == 1]
+        val_norm = [r for r in val_list if r.is_important == 0]
+        n_norm_keep = max(1, max_val_skus - len(val_imp))
+        if len(val_norm) > n_norm_keep:
+            chosen = rng.choice(len(val_norm), size=n_norm_keep, replace=False)
+            val_norm = [val_norm[int(i)] for i in chosen]
+        val_list = val_imp + val_norm
 
     return train_list, val_list
 
