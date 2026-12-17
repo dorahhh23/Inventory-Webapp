@@ -1,9 +1,10 @@
 # 补货预测与库存结构分析
 
-这是一个基于 Streamlit 的补货预测分析工具，包含两个独立的一级页面：
+这是一个基于 Streamlit 的补货预测分析工具，包含三个独立的一级页面：
 
 - **补货预测异常识别**：识别降级误补货、退货异常和疑似偶发性大单。
 - **库存结构分析**：结合 Replenishment 表与价格表，分析库存覆盖、库存金额和产品结构。
+- **智能补货预测（RL）**：上传历史快照表与全字段补货报表，筛选 `NORMAL` / `PHASING OUT`、`PARENT` 且具备完整一年历史数据的物料，直接训练 PPO-Lagrangian 补货模型并导出公式算法 vs 新算法下单量对比 Excel。
 
 ## 启动
 
@@ -168,8 +169,10 @@ python -m streamlit run app.py
 - `return_anomaly.py`：`ReturnAnomalyAnalyzer`，负责退货异常、库存覆盖和断货判断。
 - `oneoff_order_analysis.py`：`OneOffOrderAnalyzer`，负责偶发大单判断。
 - `inventory_structure_analysis.py`：`InventoryStructureAnalyzer`，负责库存字段识别、Parent 筛选、价格关联、库存分类、汇总、数据检查和 Excel 输出。
+- `rl_replenishment.py`：PPO-Lagrangian 智能补货预测模块，负责两份两行表头报表解析、物料筛选（`PARENT` + `NORMAL`/`PHASING OUT` + 完整一年历史数据）、从下一周开始计算 Reward 的端到端训练、批量预测和 Excel 汇总导出。
 - `tests/test_forecast_analyzer.py`：补货预测异常分析测试。
 - `tests/test_inventory_structure_analysis.py`：库存结构分析和 Excel 导出测试。
+- `tests/test_rl_replenishment.py`：RL 补货预测数据筛选、训练、预测与 Excel 导出测试。
 
 ## 测试
 

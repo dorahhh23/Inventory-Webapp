@@ -1130,9 +1130,354 @@ def render_inventory_page() -> None:
     )
 
 
+def _prepare_rl_dataset_cached(
+    snapshot_bytes: bytes,
+    snapshot_name: str,
+    all_field_bytes: bytes,
+    all_field_name: str,
+    lookback_weeks: int,
+    lead_time: int,
+    cover_weeks: int,
+):
+    from rl_replenishment import RLReplenishmentConfig, prepare_dataset_from_uploads
+
+    cfg = RLReplenishmentConfig(
+        lookback_weeks=lookback_weeks,
+        lead_time=lead_time,
+        cover_weeks=cover_weeks,
+    )
+    return prepare_dataset_from_uploads(
+        snapshot_bytes=snapshot_bytes,
+        snapshot_filename=snapshot_name,
+        all_field_bytes=all_field_bytes,
+        all_field_filename=all_field_name,
+        cfg=cfg,
+    )
+
+
+def render_rl_replenishment_page() -> None:
+    st.title("智能补货预测（RL）")
+    st.caption(
+        "上传历史快照表与 Replenishment Forecastint Report All Field，"
+        "仅筛选产品状态为 NORMAL / PHASING OUT、级别为 PARENT 且有完整一年历史数据的物料，"
+        "直接训练 PPO-Lagrangian 模型（Reward 从下一周开始计算）并导出公式算法 vs 新算法下单量对比 Excel。"
+    )
+
+    try:
+        from rl_replenishment import (
+            RLReplenishmentConfig,
+            export_rl_prediction_excel,
+            train_and_predict,
+        )
+    except ImportError as exc:
+        st.error(f"缺少智能补货预测模块依赖（请先安装 requirements.txt，包含 torch）：{exc}")
+        return
+
+    col1, col2 = st.columns(2, gap="large")
+    with col1:
+        with st.container(border=True):
+            st.markdown("#### 1. 历史快照文件（Snapshot）")
+            snapshot_file = st.file_uploader(
+                "上传历史快照文件 (.xlsx / .csv)",
+                type=["xlsx", "xls", "csv"],
+                key="rl_snapshot_file",
+                label_visibility="collapsed",
+            )
+            st.caption("用于验证完整一年历史数据并提供训练模拟初始库存（非限制库存、未清订单、在途、在产）。")
+    with col2:
+        with st.container(border=True):
+            st.markdown("#### 2. 全字段补货报表（All Field）")
+            all_field_file = st.file_uploader(
+                "上传 Replenishment Forecastint Report All Field (.xlsx / .csv)",
+                type=["xlsx", "xls", "csv"],
+                key="rl_all_field_file",
+                label_visibility="collapsed",
+            )
+            st.caption("需包含两行表头、级别、产品状态、产品组、完整历史周销量、当前库存及公式推荐下单量。")
+
+    with st.expander("模型训练与业务参数设置", expanded=False):
+        p1, p2, p3, p4 = st.columns(4)
+        seq_encoder = p1.selectbox("序列编码器", ["cnn", "gru"], index=0, key="rl_seq_encoder")
+        num_iterations = int(
+            p2.number_input("训练迭代轮数", min_value=5, max_value=300, value=60, step=5, key="rl_iters")
+        )
+        skus_per_iter = int(
+            p3.number_input("每轮采样 SKU 数", min_value=8, max_value=256, value=64, step=8, key="rl_skus_per_iter")
+        )
+        max_demand_multiplier = float(
+            p4.selectbox("需求倍数上限 (M)", [2.5, 5.0, 10.0], index=1, key="rl_max_mult")
+        )
+
+        q1, q2, q3, q4 = st.columns(4)
+        lookback_weeks = int(
+            q1.number_input("历史观测窗口 (周)", min_value=12, max_value=45, value=32, step=1, key="rl_lookback")
+        )
+        lead_time = int(
+            q2.number_input("海运提前期 (周)", min_value=4, max_value=24, value=15, step=1, key="rl_lead_time")
+        )
+        cover_weeks = int(
+            q3.number_input("到货覆盖周数", min_value=1, max_value=12, value=4, step=1, key="rl_cover_weeks")
+        )
+        seed = int(
+            q4.number_input("随机种子", min_value=0, max_value=99999, value=42, step=1, key="rl_seed")
+        )
+
+        r1, r2 = st.columns(2)
+        fr_target_normal = float(
+            r1.slider("普通物料目标 FR", min_value=0.50, max_value=0.99, value=0.80, step=0.01, key="rl_fr_norm")
+        )
+        fr_target_important = float(
+            r2.slider("重要物料 (PA) 目标 FR", min_value=0.50, max_value=0.99, value=0.90, step=0.01, key="rl_fr_pa")
+        )
+
+    if snapshot_file is None or all_field_file is None:
+        st.info("请先上传以上两个文件。上传完成后系统会自动执行物料筛选并展示可训练物料统计。")
+        return
+
+    snap_bytes = snapshot_file.getvalue()
+    af_bytes = all_field_file.getvalue()
+    data_sig = hashlib.sha256(
+        snap_bytes + af_bytes + f"|{lookback_weeks}|{lead_time}|{cover_weeks}".encode("utf-8")
+    ).hexdigest()
+
+    prep_cache_key = "rl_prepared_dataset_cache"
+    if st.session_state.get(f"{prep_cache_key}_sig") != data_sig:
+        with st.spinner("正在解析两份报表并筛选符合条件的物料…"):
+            try:
+                prepared = _prepare_rl_dataset_cached(
+                    snap_bytes,
+                    snapshot_file.name,
+                    af_bytes,
+                    all_field_file.name,
+                    lookback_weeks,
+                    lead_time,
+                    cover_weeks,
+                )
+            except Exception as exc:
+                st.error(f"数据解析或筛选失败：{exc}")
+                return
+            st.session_state[prep_cache_key] = prepared
+            st.session_state[f"{prep_cache_key}_sig"] = data_sig
+    else:
+        prepared = st.session_state[prep_cache_key]
+
+    diag = prepared.diagnostics
+    st.markdown("### 1. 物料筛选结果")
+    m_cols = st.columns(5)
+    m_cols[0].metric("All Field 总行数", f"{diag['AllField总行数']:,}")
+    m_cols[1].metric("Parent 行数", f"{diag['Parent行数']:,}")
+    m_cols[2].metric("Normal/Phasing Out", f"{diag['Parent且Normal/PhasingOut行数']:,}")
+    m_cols[3].metric("最终纳入物料数", f"{diag['最终纳入训练与预测物料数']:,}")
+    m_cols[4].metric("其中重要物料 (PA)", f"{diag['重要物料(PA)数']:,}")
+    st.caption(
+        f"历史周区间：{diag['历史周区间']}（共 {diag['周历史长度']} 周）｜"
+        f"模拟训练区间：{diag['模拟训练周区间']}｜对齐历史快照：{diag['对齐历史快照日期']}｜"
+        f"缺失历史快照剔除 {diag['缺失历史快照剔除数']:,} 个，周销量不完整剔除 {diag['周销量不完整剔除数']:,} 个。"
+    )
+
+    if diag["最终纳入训练与预测物料数"] == 0:
+        st.warning("当前两份文件没有交集物料满足筛选条件，请核对物料代码或上传完整的真实报表。")
+        return
+
+    st.markdown("### 2. 模型训练与补货预测")
+    train_clicked = st.button("开始训练模型并生成补货预测", type="primary", use_container_width=False)
+
+    result_key = "rl_training_result"
+    excel_key = "rl_training_excel_bytes"
+    sig_key = "rl_training_result_sig"
+
+    if train_clicked:
+        cfg = RLReplenishmentConfig(
+            lookback_weeks=lookback_weeks,
+            lead_time=lead_time,
+            cover_weeks=cover_weeks,
+            fr_target_normal=fr_target_normal,
+            fr_target_important=fr_target_important,
+            seq_encoder=seq_encoder,
+            num_iterations=num_iterations,
+            skus_per_iter=skus_per_iter,
+            max_demand_multiplier=max_demand_multiplier,
+            seed=seed,
+        )
+        progress_bar = st.progress(0.0, text="正在初始化 PPO-Lagrangian 模型…")
+        status_box = st.empty()
+
+        def _on_progress(it: int, total: int, log_row: dict) -> None:
+            pct = min(1.0, it / max(1, total))
+            rew = log_row.get("train_mean_ep_reward", 0.0)
+            fr_n = log_row.get("train_mean_FR_normal")
+            fr_p = log_row.get("train_mean_FR_important")
+            fr_n_str = f"{fr_n:.2%}" if fr_n is not None else "—"
+            fr_p_str = f"{fr_p:.2%}" if fr_p is not None else "—"
+            progress_bar.progress(pct, text=f"训练中：第 {it}/{total} 轮")
+            status_box.caption(
+                f"Iter {it}/{total} ｜ 平均回合 Reward: {rew:.2f} ｜ "
+                f"训练普通 FR: {fr_n_str} ｜ 训练 PA FR: {fr_p_str}"
+            )
+
+        try:
+            res = train_and_predict(prepared, cfg, progress_callback=_on_progress)
+            excel_bytes = export_rl_prediction_excel(res)
+        except Exception as exc:
+            st.error(f"模型训练或预测失败：{exc}")
+            return
+
+        progress_bar.progress(1.0, text=f"训练与预测完成（耗时 {res.elapsed_sec:.1f} 秒）")
+        st.session_state[result_key] = res
+        st.session_state[excel_key] = excel_bytes
+        st.session_state[sig_key] = data_sig
+
+    if result_key not in st.session_state or st.session_state.get(sig_key) != data_sig:
+        st.info("点击上方“开始训练模型并生成补货预测”按钮即可基于当前上传的两份文件直接训练并导出结果。")
+        return
+
+    res = st.session_state[result_key]
+    excel_bytes = st.session_state[excel_key]
+    pred_df = res.predictions_df
+    group_df = res.group_summary_df
+
+    total_formula = float(pred_df["公式算法下单量"].sum())
+    total_rl = float(pred_df["新算法下单量"].sum())
+    total_diff = total_rl - total_formula
+    total_pct = (total_diff / total_formula) if total_formula > 0 else float("nan")
+
+    st.markdown("### 3. 预测汇总与导出")
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("预测物料数", f"{len(pred_df):,}")
+    k2.metric("公式算法总下单量", f"{total_formula:,.0f}")
+    k3.metric("新算法总下单量", f"{total_rl:,.0f}")
+    k4.metric(
+        "总下单量差异 (新-公式)",
+        f"{total_diff:+,.0f}",
+        delta=None if pd.isna(total_pct) else f"{total_pct:+.2%}",
+    )
+
+    dl1, dl2 = st.columns([2, 1])
+    with dl1:
+        st.download_button(
+            "下载补货预测汇总 (.xlsx)",
+            data=excel_bytes,
+            file_name="RL补货预测对比汇总.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            type="primary",
+        )
+    with dl2:
+        st.download_button(
+            "下载本次训练模型权重 (.pt)",
+            data=res.checkpoint_bytes,
+            file_name="ppo_lagrangian_model.pt",
+            mime="application/octet-stream",
+        )
+
+    tab_detail, tab_group, tab_train = st.tabs(["补货预测明细（公式 vs 新算法）", "产品组汇总对比", "训练过程监控"])
+    with tab_detail:
+        f1, f2 = st.columns(2)
+        groups = sorted(pred_df["产品组描述"].dropna().unique().tolist())
+        selected_groups = f1.multiselect("按产品组筛选", groups, default=[], key="rl_filter_groups")
+        statuses = sorted(pred_df["产品状态"].dropna().unique().tolist())
+        selected_statuses = f2.multiselect("按产品状态筛选", statuses, default=[], key="rl_filter_statuses")
+
+        view_df = pred_df
+        if selected_groups:
+            view_df = view_df[view_df["产品组描述"].isin(selected_groups)]
+        if selected_statuses:
+            view_df = view_df[view_df["产品状态"].isin(selected_statuses)]
+
+        st.dataframe(
+            view_df.style.format(
+                {
+                    "公式算法下单量": "{:,.2f}",
+                    "新算法下单量": "{:,.2f}",
+                    "下单量差异(新-公式)": "{:+,.2f}",
+                    "差异比例": "{:+.2%}",
+                    "当前可用库存": "{:,.2f}",
+                    "在途+在产": "{:,.2f}",
+                    "近32周周均销量": "{:,.2f}",
+                },
+                na_rep="",
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+    with tab_group:
+        if not group_df.empty:
+            chart_df = group_df.head(20)
+            fig = go.Figure()
+            fig.add_bar(name="公式算法下单量", x=chart_df["产品组描述"], y=chart_df["公式算法下单量"])
+            fig.add_bar(name="新算法下单量", x=chart_df["产品组描述"], y=chart_df["新算法下单量"])
+            fig.update_layout(
+                barmode="group",
+                title="各产品组下单量对比（Top 20）",
+                xaxis_title="产品组",
+                yaxis_title="下单量",
+                height=420,
+            )
+            st.plotly_chart(fig, use_container_width=True)
+
+        st.dataframe(
+            group_df.style.format(
+                {
+                    "物料数": "{:,}",
+                    "公式算法下单量": "{:,.2f}",
+                    "新算法下单量": "{:,.2f}",
+                    "下单量差异(新-公式)": "{:+,.2f}",
+                    "差异比例": "{:+.2%}",
+                },
+                na_rep="",
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+    with tab_train:
+        log_df = res.training_log_df
+        if not log_df.empty:
+            c_left, c_right = st.columns(2)
+            with c_left:
+                fig_rew = go.Figure()
+                fig_rew.add_trace(
+                    go.Scatter(
+                        x=log_df["iteration"],
+                        y=log_df["train_mean_ep_reward"],
+                        mode="lines+markers",
+                        name="训练平均回合 Reward",
+                    )
+                )
+                fig_rew.update_layout(title="训练 Reward 收敛曲线", xaxis_title="Iteration", yaxis_title="Reward", height=340)
+                st.plotly_chart(fig_rew, use_container_width=True)
+            with c_right:
+                fig_fr = go.Figure()
+                if "train_mean_FR_normal" in log_df:
+                    fig_fr.add_trace(
+                        go.Scatter(
+                            x=log_df["iteration"],
+                            y=log_df["train_mean_FR_normal"],
+                            mode="lines+markers",
+                            name="普通物料 FR",
+                        )
+                    )
+                if "train_mean_FR_important" in log_df:
+                    fig_fr.add_trace(
+                        go.Scatter(
+                            x=log_df["iteration"],
+                            y=log_df["train_mean_FR_important"],
+                            mode="lines+markers",
+                            name="重要物料 (PA) FR",
+                        )
+                    )
+                fig_fr.update_layout(title="训练 Fill Rate 趋势", xaxis_title="Iteration", yaxis_title="FR", height=340)
+                st.plotly_chart(fig_fr, use_container_width=True)
+
+            with st.expander("查看完整训练日志"):
+                st.dataframe(log_df, use_container_width=True, hide_index=True)
+
+
 st.set_page_config(page_title="补货与库存分析", page_icon="📦", layout="wide")
-page = st.sidebar.radio("页面选择：", ["补货预测异常识别", "库存结构分析"])
+page = st.sidebar.radio("页面选择：", ["补货预测异常识别", "库存结构分析", "智能补货预测（RL）"])
 if page == "补货预测异常识别":
     render_anomaly_page()
-else:
+elif page == "库存结构分析":
     render_inventory_page()
+else:
+    render_rl_replenishment_page()
