@@ -1222,7 +1222,7 @@ def render_rl_replenishment_page() -> None:
             p2.number_input("训练迭代轮数", min_value=5, max_value=300, value=80, step=5, key="rl_iters")
         )
         skus_per_iter = int(
-            p3.number_input("每轮采样 SKU 数", min_value=8, max_value=256, value=64, step=8, key="rl_skus_per_iter")
+            p3.number_input("每轮采样 SKU 数 (0=全量)", min_value=0, max_value=512, value=192, step=32, key="rl_skus_per_iter")
         )
         max_demand_multiplier = float(
             p4.selectbox("需求倍数上限 (M)", [2.5, 5.0, 10.0], index=1, key="rl_max_mult")

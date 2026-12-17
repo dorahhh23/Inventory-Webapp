@@ -63,8 +63,8 @@ class RLReplenishmentConfig:
 
     lost_sales_weight: float = 0.5
     lost_sales_fixed_penalty: float = 0.1
-    lambda_normal_init: float = 1.0
-    lambda_important_init: float = 2.0
+    lambda_normal_init: float = 0.5
+    lambda_important_init: float = 1.0
     lambda_lr: float = 0.5
     lambda_max: float = 20.0
     fr_violation_tolerance_normal: float = 0.0
@@ -79,12 +79,13 @@ class RLReplenishmentConfig:
     lr: float = 3e-4
     ppo_epochs: int = 6
     batch_size: int = 256
+    target_kl: float = 0.03
     value_coef: float = 0.5
     entropy_coef: float = 0.005
     max_grad_norm: float = 0.5
     max_demand_multiplier: float = 5.0
     num_iterations: int = 80
-    skus_per_iter: int = 64
+    skus_per_iter: int = 192
     eval_interval: int = 5
     mask_unlanded_actions: bool = True
     device: str = "auto"
@@ -1255,7 +1256,9 @@ class ScenarioActorCritic(nn.Module):
         self, seq_x: torch.Tensor, curr_x: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         feat = self._encode(seq_x, curr_x)
-        mean = self.actor_mean(feat)
+        # Soft-bound mean into [-4.5, 3.0] to prevent sigmoid gradient vanishing
+        raw_mean = self.actor_mean(feat)
+        mean = -0.75 + 3.75 * torch.tanh((raw_mean + 0.75) / 3.75)
         log_std = torch.clamp(self.actor_log_std, -2.5, -0.5).expand_as(mean)
         value = self.critic_head(feat).squeeze(-1)
         return mean, log_std, value
@@ -1621,10 +1624,22 @@ def train_and_predict(
     best_val_summary: Dict[str, Any] = {}
     logs: List[Dict[str, Any]] = []
 
+    train_pa = [r for r in train_skus if r.is_important == 1]
+    train_norm = [r for r in train_skus if r.is_important == 0]
+
     for it in range(1, cfg.num_iterations + 1):
         if cfg.skus_per_iter > 0 and cfg.skus_per_iter < len(train_skus):
-            chosen_idx = rng.choice(len(train_skus), size=cfg.skus_per_iter, replace=False)
-            chosen_skus = [train_skus[int(i)] for i in chosen_idx]
+            # Stratified sampling so PA important SKUs are consistently represented every iteration
+            if train_pa and train_norm:
+                pa_ratio = len(train_pa) / len(train_skus)
+                n_pa = min(len(train_pa), max(4, int(round(cfg.skus_per_iter * pa_ratio))))
+                n_norm = min(len(train_norm), max(1, cfg.skus_per_iter - n_pa))
+                pa_idx = rng.choice(len(train_pa), size=n_pa, replace=False)
+                norm_idx = rng.choice(len(train_norm), size=n_norm, replace=False)
+                chosen_skus = [train_pa[int(i)] for i in pa_idx] + [train_norm[int(i)] for i in norm_idx]
+            else:
+                chosen_idx = rng.choice(len(train_skus), size=cfg.skus_per_iter, replace=False)
+                chosen_skus = [train_skus[int(i)] for i in chosen_idx]
         else:
             chosen_skus = train_skus
 
@@ -1770,16 +1785,22 @@ def train_and_predict(
         else:
             adv_t = (adv_t - adv_t.mean()) / (adv_t.std(unbiased=False) + 1e-8)
 
-        mb_size = min(cfg.batch_size, n)
+        # Scale minibatch size with rollout size (~8 minibatches/epoch) + KL early stopping
+        # to prevent PPO policy overshoot when skus_per_iter is large (e.g. 192-512)
+        mb_size = min(n, max(cfg.batch_size, n // 8))
         p_losses, v_losses, entropies = [], [], []
+        kl_exceeded = False
         for _ in range(cfg.ppo_epochs):
+            if kl_exceeded:
+                break
             perm = torch.randperm(n, device=device)
             for start in range(0, n, mb_size):
                 idx = perm[start : start + mb_size]
                 _, new_logp, entropy, new_val = policy.get_action_and_value(
                     seq_t[idx], curr_t[idx], action=act_t[idx]
                 )
-                ratio = torch.exp(new_logp - old_logp_t[idx])
+                log_ratio = new_logp - old_logp_t[idx]
+                ratio = torch.exp(log_ratio)
                 surr1 = ratio * adv_t[idx]
                 surr2 = torch.clamp(ratio, 1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * adv_t[idx]
                 per_step_policy_loss = -torch.min(surr1, surr2)
@@ -1788,9 +1809,11 @@ def train_and_predict(
                 if m_sum.item() > 0.0:
                     p_loss = (per_step_policy_loss * m).sum() / m_sum
                     ent_mean = (entropy * m).sum() / m_sum
+                    approx_kl = (((ratio - 1.0) - log_ratio) * m).sum() / m_sum
                 else:
                     p_loss = per_step_policy_loss.new_tensor(0.0)
                     ent_mean = entropy.new_tensor(0.0)
+                    approx_kl = log_ratio.new_tensor(0.0)
 
                 v_loss = F.mse_loss(new_val, ret_t[idx])
                 loss = p_loss + cfg.value_coef * v_loss - cfg.entropy_coef * ent_mean
@@ -1803,6 +1826,10 @@ def train_and_predict(
                 p_losses.append(float(p_loss.item()))
                 v_losses.append(float(v_loss.item()))
                 entropies.append(float(ent_mean.item()))
+
+                if cfg.target_kl > 0.0 and float(approx_kl.item()) > cfg.target_kl:
+                    kl_exceeded = True
+                    break
 
         mean_fr_norm = float(np.mean(fr_normal_rollout)) if fr_normal_rollout else None
         mean_fr_imp = float(np.mean(fr_important_rollout)) if fr_important_rollout else None
