@@ -61,7 +61,7 @@ class RLReplenishmentConfig:
     initial_last_valid_fr: float = 1.0
 
     val_ratio: float = 0.20
-    max_val_skus: int = 250
+    price_quantiles: int = 3
 
     # Exact Reward & Lagrangian parameters from RL/src/config.py
     lost_sales_weight: float = 0.5
@@ -1387,48 +1387,81 @@ class ScenarioActorCritic(nn.Module):
 # PPO-Lagrangian Trainer & Inference
 # ---------------------------------------------------------------------------
 
+def _classify_demand_group(new_orders: np.ndarray) -> str:
+    """Syntetos-Boylan demand classification (Smooth / Erratic / Intermittent / Lumpy)."""
+    pos = new_orders[new_orders > 0.0]
+    if len(pos) == 0:
+        return "Lumpy"
+    adi = float(len(new_orders)) / float(len(pos))
+    mean_pos = float(np.mean(pos))
+    cv2 = (float(np.std(pos)) / mean_pos) ** 2 if mean_pos > 0 else 0.0
+    if adi < 1.32 and cv2 < 0.49:
+        return "Smooth"
+    if adi < 1.32 and cv2 >= 0.49:
+        return "Erratic"
+    if adi >= 1.32 and cv2 < 0.49:
+        return "Intermittent"
+    return "Lumpy"
+
+
 def _split_train_val(
     records: List[SKUTrainingRecord],
     val_ratio: float,
-    max_val_skus: int,
+    price_quantiles: int,
     seed: int,
 ) -> Tuple[List[SKUTrainingRecord], List[SKUTrainingRecord]]:
+    """Exact stratified split matching RL/src/split.py:
+    stratify by (is_important, demand_group, unit_value_quantile) with no truncation.
+    """
     if len(records) <= 3 or val_ratio <= 0.0:
         return records, records
 
-    rng = np.random.default_rng(seed)
-    imp = [r for r in records if r.is_important == 1]
-    norm = [r for r in records if r.is_important == 0]
+    df = pd.DataFrame(
+        {
+            "idx": np.arange(len(records)),
+            "sku_id": [r.sku_id for r in records],
+            "is_important": [r.is_important for r in records],
+            "demand_group": [_classify_demand_group(r.new_orders) for r in records],
+            "unit_value": [r.unit_value for r in records],
+        }
+    )
+    q = min(price_quantiles, len(df))
+    if q >= 2:
+        df["price_bin"] = pd.qcut(
+            df["unit_value"].rank(method="first"),
+            q=q,
+            labels=[f"P{i + 1}" for i in range(q)],
+        ).astype(str)
+    else:
+        df["price_bin"] = "P1"
 
-    val_list: List[SKUTrainingRecord] = []
-    train_list: List[SKUTrainingRecord] = []
+    df["stratum"] = (
+        df["is_important"].astype(str)
+        + "|"
+        + df["demand_group"].astype(str)
+        + "|"
+        + df["price_bin"]
+    )
 
-    for bucket in (imp, norm):
-        if not bucket:
-            continue
-        idx = np.arange(len(bucket))
-        rng.shuffle(idx)
-        n_val = max(1, int(round(len(bucket) * val_ratio))) if len(bucket) >= 5 else 0
-        val_idx = set(idx[:n_val].tolist())
-        for i, rec in enumerate(bucket):
-            if i in val_idx:
-                val_list.append(rec)
-            else:
-                train_list.append(rec)
+    rng = np.random.default_rng(seed + 1000)
+    val_indices: set[int] = set()
 
+    for _, group in df.groupby("stratum", sort=True):
+        idxs = group["idx"].to_numpy().copy()
+        rng.shuffle(idxs)
+        n = len(idxs)
+        if n <= 1:
+            n_val = 0
+        else:
+            n_val = int(round(n * val_ratio))
+            n_val = max(1, min(n - 1, n_val))
+        if n_val > 0:
+            val_indices.update(idxs[:n_val].tolist())
+
+    train_list = [r for i, r in enumerate(records) if i not in val_indices]
+    val_list = [r for i, r in enumerate(records) if i in val_indices]
     if not val_list:
-        val_list = train_list[: min(len(train_list), max(1, int(round(len(train_list) * val_ratio))))]
-    if len(val_list) > max_val_skus:
-        # Keep ALL important (PA) validation SKUs so PA FR is low-variance,
-        # and subsample only the normal validation bucket to fit max_val_skus.
-        val_imp = [r for r in val_list if r.is_important == 1]
-        val_norm = [r for r in val_list if r.is_important == 0]
-        n_norm_keep = max(1, max_val_skus - len(val_imp))
-        if len(val_norm) > n_norm_keep:
-            chosen = rng.choice(len(val_norm), size=n_norm_keep, replace=False)
-            val_norm = [val_norm[int(i)] for i in chosen]
-        val_list = val_imp + val_norm
-
+        val_list = train_list[: max(1, int(round(len(train_list) * val_ratio)))]
     return train_list, val_list
 
 
@@ -1779,7 +1812,7 @@ def train_and_predict(
     train_skus, val_skus = _split_train_val(
         dataset.records,
         val_ratio=cfg.val_ratio,
-        max_val_skus=cfg.max_val_skus,
+        price_quantiles=cfg.price_quantiles,
         seed=cfg.seed,
     )
 
@@ -1801,22 +1834,10 @@ def train_and_predict(
     best_val_summary: Dict[str, Any] = {}
     logs: List[Dict[str, Any]] = []
 
-    train_pa = [r for r in train_skus if r.is_important == 1]
-    train_norm = [r for r in train_skus if r.is_important == 0]
-
     for it in range(1, cfg.num_iterations + 1):
         if cfg.skus_per_iter > 0 and cfg.skus_per_iter < len(train_skus):
-            # Stratified sampling so PA important SKUs are consistently represented every iteration
-            if train_pa and train_norm:
-                pa_ratio = len(train_pa) / len(train_skus)
-                n_pa = min(len(train_pa), max(4, int(round(cfg.skus_per_iter * pa_ratio))))
-                n_norm = min(len(train_norm), max(1, cfg.skus_per_iter - n_pa))
-                pa_idx = rng.choice(len(train_pa), size=n_pa, replace=False)
-                norm_idx = rng.choice(len(train_norm), size=n_norm, replace=False)
-                chosen_skus = [train_pa[int(i)] for i in pa_idx] + [train_norm[int(i)] for i in norm_idx]
-            else:
-                chosen_idx = rng.choice(len(train_skus), size=cfg.skus_per_iter, replace=False)
-                chosen_skus = [train_skus[int(i)] for i in chosen_idx]
+            chosen_idx = rng.choice(len(train_skus), size=cfg.skus_per_iter, replace=False)
+            chosen_skus = [train_skus[int(i)] for i in chosen_idx]
         else:
             chosen_skus = train_skus
 
