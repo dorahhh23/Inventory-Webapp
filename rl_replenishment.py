@@ -63,17 +63,17 @@ class RLReplenishmentConfig:
     val_ratio: float = 0.20
     max_val_skus: int = 250
 
-    inventory_cost_weight: float = 2.0
-    lost_sales_weight: float = 0.0
-    lost_sales_fixed_penalty: float = 0.0
-    lambda_normal_init: float = 0.2
-    lambda_important_init: float = 0.8
+    # Exact Reward & Lagrangian parameters from RL/src/config.py
+    lost_sales_weight: float = 0.5
+    lost_sales_fixed_penalty: float = 0.1
+    lambda_normal_init: float = 1.0
+    lambda_important_init: float = 2.0
     lambda_lr: float = 0.5
     lambda_max: float = 20.0
     fr_violation_tolerance_normal: float = 0.0
     fr_violation_tolerance_important: float = 0.0
 
-    # PPO hyperparameters
+    # Exact PPO hyperparameters from RL/src/rl_agent.py
     seq_encoder: str = "cnn"  # "cnn" or "gru"
     hidden_dim: int = 128
     gamma: float = 0.985
@@ -82,13 +82,12 @@ class RLReplenishmentConfig:
     lr: float = 3e-4
     ppo_epochs: int = 6
     batch_size: int = 256
-    target_kl: float = 0.03
     value_coef: float = 0.5
     entropy_coef: float = 0.005
     max_grad_norm: float = 0.5
     max_demand_multiplier: float = 5.0
-    num_iterations: int = 80
-    skus_per_iter: int = 192
+    num_iterations: int = 100
+    skus_per_iter: int = 64
     eval_interval: int = 5
     mask_unlanded_actions: bool = True
     device: str = "auto"
@@ -1044,11 +1043,7 @@ def compute_weekly_reward(
     inventory_capital_raw = float(unit_value) * excess_available
 
     price_scale = compute_price_scale(unit_value, median_log_price)
-    inventory_cost_norm = (
-        cfg.inventory_cost_weight
-        * price_scale
-        * (excess_available / (cfg.cover_weeks * demand_scale))
-    )
+    inventory_cost_norm = price_scale * (excess_available / (cfg.cover_weeks * demand_scale))
 
     if lost_sales > 0.0:
         lost_sales_penalty_norm = cfg.lost_sales_weight * (
@@ -1294,8 +1289,7 @@ def action_to_scenario_new_orders(
 
 
 class ScenarioActorCritic(nn.Module):
-    """Decoupled Actor and Critic networks so large value-function MSE gradients
-    never starve or corrupt the Actor policy gradients."""
+    """Exact Dual-branch Actor-Critic from RL/src/rl_agent.py."""
 
     def __init__(
         self,
@@ -1311,123 +1305,65 @@ class ScenarioActorCritic(nn.Module):
         self.action_dim = action_dim
         self.max_demand_multiplier = float(max_demand_multiplier)
 
-        def _make_seq_encoder() -> Tuple[nn.Module, int]:
-            if seq_encoder == "cnn":
-                net = nn.Sequential(
-                    nn.Conv1d(seq_channels, 32, kernel_size=3, padding=1),
-                    nn.ReLU(),
-                    nn.Conv1d(32, 64, kernel_size=3, padding=2, dilation=2),
-                    nn.ReLU(),
-                    nn.Conv1d(64, 64, kernel_size=3, padding=1),
-                    nn.ReLU(),
-                )
-                return net, 128
-            elif seq_encoder == "gru":
-                net = nn.GRU(
-                    input_size=seq_channels,
-                    hidden_size=64,
-                    num_layers=1,
-                    batch_first=True,
-                )
-                return net, 64
+        if seq_encoder == "cnn":
+            self.seq_net = nn.Sequential(
+                nn.Conv1d(seq_channels, 32, kernel_size=3, padding=1),
+                nn.ReLU(),
+                nn.Conv1d(32, 64, kernel_size=3, padding=2, dilation=2),
+                nn.ReLU(),
+                nn.Conv1d(64, 64, kernel_size=3, padding=1),
+                nn.ReLU(),
+            )
+            seq_out_dim = 128
+        elif seq_encoder == "gru":
+            self.gru = nn.GRU(
+                input_size=seq_channels,
+                hidden_size=64,
+                num_layers=1,
+                batch_first=True,
+            )
+            seq_out_dim = 64
+        else:
             raise ValueError(f"Unknown seq_encoder: {seq_encoder}")
 
-        # Separate Actor branch
-        self.actor_seq_net, seq_out_dim = _make_seq_encoder()
-        self.actor_curr_net = nn.Sequential(
+        self.curr_net = nn.Sequential(
             nn.Linear(curr_dim, 64),
             nn.ReLU(),
             nn.Linear(64, 64),
             nn.ReLU(),
         )
-        self.actor_fusion = nn.Sequential(
+        self.fusion = nn.Sequential(
             nn.Linear(seq_out_dim + 64, hidden_dim),
             nn.ReLU(),
             nn.Linear(hidden_dim, hidden_dim),
             nn.ReLU(),
         )
-        init_bias = -math.log(max(self.max_demand_multiplier - 1.0, 1e-6))
-        self.actor_mean_normal = nn.Linear(hidden_dim, action_dim)
-        self.actor_mean_important = nn.Linear(hidden_dim, action_dim)
-        for head in (self.actor_mean_normal, self.actor_mean_important):
-            nn.init.zeros_(head.weight)
-            nn.init.constant_(head.bias, init_bias)
-        self.actor_log_std = nn.Parameter(torch.full((action_dim,), -1.0))
 
-        # Separate Critic branch
-        self.critic_seq_net, _ = _make_seq_encoder()
-        self.critic_curr_net = nn.Sequential(
-            nn.Linear(curr_dim, 64),
-            nn.ReLU(),
-            nn.Linear(64, 64),
-            nn.ReLU(),
-        )
-        self.critic_fusion = nn.Sequential(
-            nn.Linear(seq_out_dim + 64, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.ReLU(),
-        )
+        self.actor_mean = nn.Linear(hidden_dim, action_dim)
+        init_bias = -math.log(max(self.max_demand_multiplier - 1.0, 1e-6))
+        nn.init.zeros_(self.actor_mean.weight)
+        nn.init.constant_(self.actor_mean.bias, init_bias)
+
+        self.actor_log_std = nn.Parameter(torch.full((action_dim,), -1.0))
         self.critic_head = nn.Linear(hidden_dim, 1)
 
-    def actor_parameters(self) -> List[nn.Parameter]:
-        params: List[nn.Parameter] = [self.actor_log_std]
-        for mod in (
-            self.actor_seq_net,
-            self.actor_curr_net,
-            self.actor_fusion,
-            self.actor_mean_normal,
-            self.actor_mean_important,
-        ):
-            params.extend(mod.parameters())
-        return params
-
-    def critic_parameters(self) -> List[nn.Parameter]:
-        params: List[nn.Parameter] = []
-        for mod in (
-            self.critic_seq_net,
-            self.critic_curr_net,
-            self.critic_fusion,
-            self.critic_head,
-        ):
-            params.extend(mod.parameters())
-        return params
-
-    def _encode_branch(
-        self,
-        seq_net: nn.Module,
-        curr_net: nn.Module,
-        fusion: nn.Module,
-        seq_x: torch.Tensor,
-        curr_x: torch.Tensor,
-    ) -> torch.Tensor:
+    def _encode(self, seq_x: torch.Tensor, curr_x: torch.Tensor) -> torch.Tensor:
         if self.seq_encoder_type == "cnn":
-            h = seq_net(seq_x.transpose(1, 2))
+            h = self.seq_net(seq_x.transpose(1, 2))
             seq_emb = torch.cat([h.mean(dim=-1), h[:, :, -1]], dim=-1)
         else:
-            _, h_n = seq_net(seq_x)
+            _, h_n = self.gru(seq_x)
             seq_emb = h_n[-1]
-        curr_emb = curr_net(curr_x)
-        return fusion(torch.cat([seq_emb, curr_emb], dim=-1))
+        curr_emb = self.curr_net(curr_x)
+        return self.fusion(torch.cat([seq_emb, curr_emb], dim=-1))
 
     def forward(
         self, seq_x: torch.Tensor, curr_x: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        actor_feat = self._encode_branch(
-            self.actor_seq_net, self.actor_curr_net, self.actor_fusion, seq_x, curr_x
-        )
-        critic_feat = self._encode_branch(
-            self.critic_seq_net, self.critic_curr_net, self.critic_fusion, seq_x, curr_x
-        )
-        is_imp = (curr_x[:, -4] > 0.5).unsqueeze(-1)
-        raw_mean = torch.where(
-            is_imp,
-            self.actor_mean_important(actor_feat),
-            self.actor_mean_normal(actor_feat),
-        )
-        mean = -0.75 + 3.75 * torch.tanh((raw_mean + 0.75) / 3.75)
+        feat = self._encode(seq_x, curr_x)
+        mean = self.actor_mean(feat)
         log_std = torch.clamp(self.actor_log_std, -2.5, -0.5).expand_as(mean)
-        value = self.critic_head(critic_feat).squeeze(-1)
+        value = self.critic_head(feat).squeeze(-1)
         return mean, log_std, value
 
     def get_action_and_value(
@@ -1856,10 +1792,7 @@ def train_and_predict(
         seq_encoder=cfg.seq_encoder,
         max_demand_multiplier=cfg.max_demand_multiplier,
     ).to(device)
-    actor_params = policy.actor_parameters()
-    critic_params = policy.critic_parameters()
-    actor_optimizer = torch.optim.Adam(actor_params, lr=cfg.lr)
-    critic_optimizer = torch.optim.Adam(critic_params, lr=cfg.lr * 3.0)
+    optimizer = torch.optim.Adam(policy.parameters(), lr=cfg.lr)
 
     best_state_dict: Optional[Dict[str, torch.Tensor]] = None
     best_feasible_cap = float("inf")
@@ -2029,22 +1962,16 @@ def train_and_predict(
         else:
             adv_t = (adv_t - adv_t.mean()) / (adv_t.std(unbiased=False) + 1e-8)
 
-        # Scale minibatch size with rollout size (~8 minibatches/epoch) + KL early stopping
-        # to prevent PPO policy overshoot when skus_per_iter is large (e.g. 192-512)
-        mb_size = min(n, max(cfg.batch_size, n // 8))
+        mb_size = min(cfg.batch_size, n)
         p_losses, v_losses, entropies = [], [], []
-        kl_exceeded = False
         for _ in range(cfg.ppo_epochs):
-            if kl_exceeded:
-                break
             perm = torch.randperm(n, device=device)
             for start in range(0, n, mb_size):
                 idx = perm[start : start + mb_size]
                 _, new_logp, entropy, new_val = policy.get_action_and_value(
                     seq_t[idx], curr_t[idx], action=act_t[idx]
                 )
-                log_ratio = new_logp - old_logp_t[idx]
-                ratio = torch.exp(log_ratio)
+                ratio = torch.exp(new_logp - old_logp_t[idx])
                 surr1 = ratio * adv_t[idx]
                 surr2 = torch.clamp(ratio, 1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * adv_t[idx]
                 per_step_policy_loss = -torch.min(surr1, surr2)
@@ -2053,32 +1980,21 @@ def train_and_predict(
                 if m_sum.item() > 0.0:
                     p_loss = (per_step_policy_loss * m).sum() / m_sum
                     ent_mean = (entropy * m).sum() / m_sum
-                    approx_kl = (((ratio - 1.0) - log_ratio) * m).sum() / m_sum
                 else:
                     p_loss = per_step_policy_loss.new_tensor(0.0)
                     ent_mean = entropy.new_tensor(0.0)
-                    approx_kl = log_ratio.new_tensor(0.0)
 
-                actor_loss = p_loss - cfg.entropy_coef * ent_mean
                 v_loss = F.mse_loss(new_val, ret_t[idx])
+                loss = p_loss + cfg.value_coef * v_loss - cfg.entropy_coef * ent_mean
 
-                actor_optimizer.zero_grad()
-                actor_loss.backward()
-                nn.utils.clip_grad_norm_(actor_params, cfg.max_grad_norm)
-                actor_optimizer.step()
-
-                critic_optimizer.zero_grad()
-                v_loss.backward()
-                nn.utils.clip_grad_norm_(critic_params, cfg.max_grad_norm)
-                critic_optimizer.step()
+                optimizer.zero_grad()
+                loss.backward()
+                nn.utils.clip_grad_norm_(policy.parameters(), cfg.max_grad_norm)
+                optimizer.step()
 
                 p_losses.append(float(p_loss.item()))
                 v_losses.append(float(v_loss.item()))
                 entropies.append(float(ent_mean.item()))
-
-                if cfg.target_kl > 0.0 and float(approx_kl.item()) > cfg.target_kl:
-                    kl_exceeded = True
-                    break
 
         mean_fr_norm = float(np.mean(fr_normal_rollout)) if fr_normal_rollout else None
         mean_fr_imp = float(np.mean(fr_important_rollout)) if fr_important_rollout else None

@@ -1189,10 +1189,10 @@ def render_rl_replenishment_page() -> None:
         p1, p2, p3, p4 = st.columns(4)
         seq_encoder = p1.selectbox("序列编码器", ["cnn", "gru"], index=0, key="rl_seq_encoder")
         num_iterations = int(
-            p2.number_input("训练迭代轮数", min_value=5, max_value=300, value=80, step=5, key="rl_iters")
+            p2.number_input("训练迭代轮数", min_value=5, max_value=300, value=100, step=5, key="rl_iters")
         )
         skus_per_iter = int(
-            p3.number_input("每轮采样 SKU 数 (0=全量)", min_value=0, max_value=512, value=192, step=32, key="rl_skus_per_iter")
+            p3.number_input("每轮采样 SKU 数 (0=全量)", min_value=0, max_value=512, value=64, step=16, key="rl_skus_per_iter")
         )
         max_demand_multiplier = float(
             p4.selectbox("需求倍数上限 (M)", [2.5, 5.0, 10.0], index=1, key="rl_max_mult")
@@ -1212,7 +1212,7 @@ def render_rl_replenishment_page() -> None:
             q4.number_input("随机种子", min_value=0, max_value=99999, value=42, step=1, key="rl_seed")
         )
 
-        r1, r2, r3, r4 = st.columns(4)
+        r1, r2, r3 = st.columns(3)
         fr_target_normal = float(
             r1.slider("普通物料目标 FR", min_value=0.50, max_value=0.99, value=0.80, step=0.01, key="rl_fr_norm")
         )
@@ -1221,9 +1221,6 @@ def render_rl_replenishment_page() -> None:
         )
         max_zero_sales_ratio = float(
             r3.slider("历史周零销量占比上限", min_value=0.50, max_value=1.00, value=0.90, step=0.05, key="rl_max_zero_ratio")
-        )
-        inventory_cost_weight = float(
-            r4.slider("库存成本惩罚权重", min_value=0.5, max_value=5.0, value=2.0, step=0.5, key="rl_inv_cost_weight", help="数值越大，算法越激进地压降多余库存占资（适当让渡多余FR）")
         )
 
     st.markdown("### 第一步：上传全字段补货报表与价格表（必填）")
@@ -1439,7 +1436,6 @@ def render_rl_replenishment_page() -> None:
 
     if train_clicked:
         cfg = RLReplenishmentConfig(
-            inventory_cost_weight=inventory_cost_weight,
             max_zero_sales_ratio=max_zero_sales_ratio,
             lookback_weeks=prepared.window_plan.lookback_weeks,
             lead_time=lead_time,
