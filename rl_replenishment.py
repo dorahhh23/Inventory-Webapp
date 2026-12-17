@@ -1903,7 +1903,11 @@ def train_and_predict(
                     max_multiplier=cfg.max_demand_multiplier,
                 )
                 next_obs, reward, done, info = envs[i].step_with_scenario(scenario)
-                step_reward = float(reward)
+                # Pre-arrival warmup weeks (week_idx < start + lead_time) get 0 reward;
+                # GAE discounts arrival-effective 8-week rewards back from t+1 with gamma.
+                step_reward = (
+                    float(reward) if info["week_idx"] >= arrival_eff_start else 0.0
+                )
 
                 per_sku_seq[i].append(seq_batch[b_idx])
                 per_sku_curr[i].append(curr_batch[b_idx])
@@ -2252,7 +2256,7 @@ def export_rl_prediction_excel(result: TrainingAndPredictionResult) -> bytes:
     summary_rows: List[Tuple[str, Any]] = [
         ("导出时间", datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
         ("训练与预测总耗时(秒)", round(result.elapsed_sec, 2)),
-        ("Reward计算口径", "从下单后下一周(t+1)开始计算"),
+        ("Reward计算口径", "前15周海运预热期不计Reward(置0)，仅有效到货评估期8周计入Reward并通过GAE从t+1折扣回传；尾部未到货动作屏蔽"),
     ]
     for k, v in result.diagnostics.items():
         summary_rows.append((str(k), v))
