@@ -63,10 +63,11 @@ class RLReplenishmentConfig:
     val_ratio: float = 0.20
     max_val_skus: int = 250
 
-    lost_sales_weight: float = 0.5
-    lost_sales_fixed_penalty: float = 0.1
-    lambda_normal_init: float = 0.5
-    lambda_important_init: float = 1.0
+    inventory_cost_weight: float = 2.0
+    lost_sales_weight: float = 0.25
+    lost_sales_fixed_penalty: float = 0.05
+    lambda_normal_init: float = 0.2
+    lambda_important_init: float = 0.5
     lambda_lr: float = 0.5
     lambda_max: float = 20.0
     fr_violation_tolerance_normal: float = 0.0
@@ -1043,7 +1044,11 @@ def compute_weekly_reward(
     inventory_capital_raw = float(unit_value) * excess_available
 
     price_scale = compute_price_scale(unit_value, median_log_price)
-    inventory_cost_norm = price_scale * (excess_available / (cfg.cover_weeks * demand_scale))
+    inventory_cost_norm = (
+        cfg.inventory_cost_weight
+        * price_scale
+        * (excess_available / (cfg.cover_weeks * demand_scale))
+    )
 
     if lost_sales > 0.0:
         lost_sales_penalty_norm = cfg.lost_sales_weight * (

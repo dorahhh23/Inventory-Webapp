@@ -1212,7 +1212,7 @@ def render_rl_replenishment_page() -> None:
             q4.number_input("随机种子", min_value=0, max_value=99999, value=42, step=1, key="rl_seed")
         )
 
-        r1, r2, r3 = st.columns(3)
+        r1, r2, r3, r4 = st.columns(4)
         fr_target_normal = float(
             r1.slider("普通物料目标 FR", min_value=0.50, max_value=0.99, value=0.80, step=0.01, key="rl_fr_norm")
         )
@@ -1221,6 +1221,9 @@ def render_rl_replenishment_page() -> None:
         )
         max_zero_sales_ratio = float(
             r3.slider("历史周零销量占比上限", min_value=0.50, max_value=1.00, value=0.90, step=0.05, key="rl_max_zero_ratio")
+        )
+        inventory_cost_weight = float(
+            r4.slider("库存成本惩罚权重", min_value=0.5, max_value=5.0, value=2.0, step=0.5, key="rl_inv_cost_weight", help="数值越大，算法越激进地压降多余库存占资（适当让渡多余FR）")
         )
 
     st.markdown("### 第一步：上传全字段补货报表与价格表（必填）")
@@ -1436,6 +1439,7 @@ def render_rl_replenishment_page() -> None:
 
     if train_clicked:
         cfg = RLReplenishmentConfig(
+            inventory_cost_weight=inventory_cost_weight,
             max_zero_sales_ratio=max_zero_sales_ratio,
             lookback_weeks=prepared.window_plan.lookback_weeks,
             lead_time=lead_time,
