@@ -16,7 +16,7 @@ import math
 import re
 import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -46,8 +46,9 @@ class RLReplenishmentConfig:
     important_stock_tier: str = "PA"
     clip_negative_sales_to_zero: bool = True
 
-    lookback_weeks: int = 32
+    lookback_weeks: int = 32  # Dynamically overridden from All Field length: total_weeks - (lead_time + valid_eval_weeks)
     lead_time: int = 15
+    valid_eval_weeks: int = 8
     cover_weeks: int = 4
 
     init_pipeline_mode: str = "split_transit_prod"
@@ -132,12 +133,31 @@ class SKUTrainingRecord:
 
 
 @dataclass
+class WindowPlan:
+    total_weeks: int
+    week_labels: List[str]
+    lookback_weeks: int
+    lead_time: int
+    valid_eval_weeks: int
+    start_week_idx: int
+    end_week_idx: int
+    eval_start_week_idx: int
+    target_snapshot_week: str
+    target_snapshot_monday: str
+    target_snapshot_sunday: str
+    lookback_range: str
+    warmup_range: str
+    eval_range: str
+
+
+@dataclass
 class PreparedDataset:
     records: List[SKUTrainingRecord]
     week_labels: List[str]
     start_week_idx: int
     end_week_idx: int
     matched_snapshot_date: str
+    window_plan: WindowPlan
     diagnostics: Dict[str, Any]
 
 
@@ -325,51 +345,122 @@ def _build_initial_pipeline(
     raise ValueError(f"Unknown init_pipeline_mode: {mode}")
 
 
-def _resolve_snapshot_and_start_week(
-    snapshot_dates: List[str],
+def _iso_week_monday_sunday(week_label: str) -> Tuple[str, str]:
+    year, week = _parse_iso_week_label(week_label)
+    try:
+        monday = date.fromisocalendar(year, week, 1)
+        sunday = date.fromisocalendar(year, week, 7)
+    except ValueError:
+        # Handle edge case of week 53 in a 52-week year
+        monday = date.fromisocalendar(year, min(week, 52), 1)
+        sunday = date.fromisocalendar(year, min(week, 52), 7)
+    return monday.isoformat(), sunday.isoformat()
+
+
+def compute_window_plan(
     week_labels: List[str],
-    cfg: RLReplenishmentConfig,
-) -> Tuple[str, int]:
-    """Align simulation start_week_idx to the uploaded snapshot date so initial inventory matches
-    the timeline and enough landed weeks exist after lead_time."""
+    lead_time: int = 15,
+    valid_eval_weeks: int = 8,
+    min_lookback_weeks: int = 8,
+) -> WindowPlan:
+    """Compute exact zero-padding lookback, warmup, and valid evaluation windows.
+
+    Guarantees:
+        - valid_eval_weeks (default 8) of landed evaluation at the end of the report
+        - lead_time (default 15) weeks of sea-freight warmup immediately before valid_eval_weeks
+        - remaining leading weeks form the pure real historical lookback window (ZERO padding)
+        - required historical snapshot aligns to the weekend of week_labels[start_week_idx - 1]
+    """
     total_weeks = len(week_labels)
-    week_isos = [_parse_iso_week_label(w) for w in week_labels]
+    sim_weeks = lead_time + valid_eval_weeks
+    lookback_weeks = total_weeks - sim_weeks
+    if lookback_weeks < min_lookback_weeks:
+        raise ValueError(
+            f"All Field 报表仅有 {total_weeks} 周实际销量，扣除 {lead_time} 周海运期 + "
+            f"{valid_eval_weeks} 周有效评估期（共 {sim_weeks} 周）后，仅剩 {lookback_weeks} 周历史观测，"
+            f"少于最低要求 {min_lookback_weeks} 周。"
+        )
 
-    # Desired default start index if a multi-date snapshot archive is uploaded
-    preferred_start = min(cfg.lookback_weeks, max(0, total_weeks - cfg.lead_time - 8))
-    target_iso = week_isos[max(0, preferred_start - 1)]
+    start_week_idx = lookback_weeks
+    end_week_idx = total_weeks - 1
+    eval_start_week_idx = start_week_idx + lead_time
+    target_snap_week = week_labels[start_week_idx - 1]
+    mon_str, sun_str = _iso_week_monday_sunday(target_snap_week)
 
-    dated_iso: List[Tuple[Tuple[int, int], str]] = []
+    return WindowPlan(
+        total_weeks=total_weeks,
+        week_labels=list(week_labels),
+        lookback_weeks=lookback_weeks,
+        lead_time=lead_time,
+        valid_eval_weeks=valid_eval_weeks,
+        start_week_idx=start_week_idx,
+        end_week_idx=end_week_idx,
+        eval_start_week_idx=eval_start_week_idx,
+        target_snapshot_week=target_snap_week,
+        target_snapshot_monday=mon_str,
+        target_snapshot_sunday=sun_str,
+        lookback_range=f"{week_labels[0]} ~ {week_labels[start_week_idx - 1]}",
+        warmup_range=f"{week_labels[start_week_idx]} ~ {week_labels[eval_start_week_idx - 1]}",
+        eval_range=f"{week_labels[eval_start_week_idx]} ~ {week_labels[end_week_idx]}",
+    )
+
+
+def inspect_all_field_window_plan(
+    all_field_bytes: bytes,
+    all_field_filename: str,
+    lead_time: int = 15,
+    valid_eval_weeks: int = 8,
+) -> WindowPlan:
+    """Inspect uploaded All Field report to determine exact lookback window and required snapshot date."""
+    all_df = read_grouped_table(all_field_bytes, all_field_filename)
+    weekly_col_entries: List[Tuple[int, int, str, Tuple[str, str]]] = []
+    for col in all_df.columns:
+        if "实际销量" not in _clean(col[0]):
+            continue
+        parsed = _parse_week_header(col[1])
+        if parsed is not None:
+            weekly_col_entries.append((parsed[0], parsed[1], parsed[2], col))
+    if not weekly_col_entries:
+        raise ValueError(
+            "未在 All Field 报表的“实际销量”分组中识别到周销量列（例如 2026'3 .. 2026'51）。"
+        )
+    weekly_col_entries.sort(key=lambda x: (x[0], x[1]))
+    week_labels = [x[2] for x in weekly_col_entries]
+    return compute_window_plan(
+        week_labels=week_labels,
+        lead_time=lead_time,
+        valid_eval_weeks=valid_eval_weeks,
+    )
+
+
+def _match_snapshot_date_to_target(
+    snapshot_dates: List[str],
+    target_week_label: str,
+) -> Tuple[str, Optional[int]]:
+    """Select the snapshot date closest to (preferring <=) the target weekend; returns (date_str, day_diff)."""
+    target_iso = _parse_iso_week_label(target_week_label)
+    _, target_sunday_str = _iso_week_monday_sunday(target_week_label)
+    target_ts = pd.Timestamp(target_sunday_str)
+
+    dated: List[Tuple[Tuple[int, int], pd.Timestamp, str]] = []
     for d in snapshot_dates:
         ts = pd.to_datetime(d, errors="coerce")
         if pd.isna(ts):
             continue
         iso = ts.isocalendar()
-        dated_iso.append(((int(iso.year), int(iso.week)), d))
+        dated.append(((int(iso.year), int(iso.week)), ts, d))
 
-    if not dated_iso:
-        fallback_start = max(0, total_weeks - cfg.lead_time - 8)
-        return (snapshot_dates[0] if snapshot_dates else "uploaded_snapshot"), fallback_start
+    if not dated:
+        return (snapshot_dates[0] if snapshot_dates else "uploaded_snapshot"), None
 
-    dated_iso.sort(key=lambda x: x[0])
-    # Pick the latest snapshot date <= preferred target week, else earliest available
-    candidates = [item for item in dated_iso if item[0] <= target_iso]
-    matched_iso, matched_date = candidates[-1] if candidates else dated_iso[0]
-
-    # Find the first week index in week_labels whose ISO week >= matched_iso
-    # (if snapshot is at weekend of week w, simulation starts at week w or w+1)
-    start_idx = 0
-    for idx, w_iso in enumerate(week_isos):
-        if w_iso >= matched_iso:
-            start_idx = idx
-            break
+    dated.sort(key=lambda x: x[1])
+    le_candidates = [item for item in dated if item[0] <= target_iso]
+    if le_candidates:
+        chosen = le_candidates[-1]
     else:
-        start_idx = max(0, total_weeks - cfg.lead_time - 8)
-
-    # Ensure at least lead_time + 2 weeks of simulation if total_weeks permits
-    max_allowed_start = max(0, total_weeks - cfg.lead_time - 2)
-    start_idx = min(start_idx, max_allowed_start)
-    return matched_date, start_idx
+        chosen = min(dated, key=lambda x: abs((x[1] - target_ts).days))
+    day_diff = int((chosen[1] - target_ts).days)
+    return chosen[2], day_diff
 
 
 def _extract_stock_grade(stock_tier: str) -> str:
@@ -535,14 +626,16 @@ def prepare_dataset_from_uploads(
     weekly_cols = [x[3] for x in weekly_col_entries]
     total_weeks = len(week_labels)
 
-    if total_weeks < cfg.lead_time + 3:
-        raise ValueError(
-            f"周历史销量列仅有 {total_weeks} 周，少于所需的 lead_time + 3 ({cfg.lead_time + 3})。"
-        )
+    window_plan = compute_window_plan(
+        week_labels=week_labels,
+        lead_time=cfg.lead_time,
+        valid_eval_weeks=cfg.valid_eval_weeks,
+    )
+    cfg.lookback_weeks = window_plan.lookback_weeks
+    start_week_idx = window_plan.start_week_idx
+    end_week_idx = window_plan.end_week_idx
 
-    end_week_idx = total_weeks - 1
-
-    # --- Detect columns in File 1 (Historical Snapshot) ---
+    # --- Detect columns in File 3 (Historical Snapshot) ---
     sp_cols = list(snap_df.columns)
     sp_date_col = _find_column(sp_cols, ["快照日期", "snapshot_date"])
     sp_sku_col = _find_column(sp_cols, ["物料代码", "物料", "material_code"], required=True)
@@ -552,17 +645,17 @@ def prepare_dataset_from_uploads(
     sp_transit_col = _find_column(sp_cols, ["在途数量", "in_transit_quantity"], required=True)
     sp_prod_col = _find_column(sp_cols, ["在产数量", "in_production_quantity"], required=True)
 
-    # Filter snapshot to the matched snapshot date and align start_week_idx to it
+    # Match snapshot date to window_plan.target_snapshot_week (week_labels[start_week_idx - 1])
     if sp_date_col is not None:
         raw_dates = [_clean(v) for v in snap_df[sp_date_col].tolist() if _clean(v)]
         unique_dates = sorted(set(raw_dates))
-        matched_snap_date, start_week_idx = _resolve_snapshot_and_start_week(
-            unique_dates, week_labels, cfg
+        matched_snap_date, snap_day_diff = _match_snapshot_date_to_target(
+            unique_dates, window_plan.target_snapshot_week
         )
         snap_subset = snap_df[snap_df[sp_date_col].map(_clean) == matched_snap_date].copy()
     else:
         matched_snap_date = "uploaded_snapshot"
-        start_week_idx = max(0, total_weeks - cfg.lead_time - 8)
+        snap_day_diff = None
         snap_subset = snap_df.copy()
 
     # Build lookup from File 1: material_code -> initial inventory state
@@ -735,10 +828,14 @@ def prepare_dataset_from_uploads(
         "重要物料(PA)数": sum(r.is_important for r in records),
         "普通物料数": sum(1 - r.is_important for r in records),
         "周历史长度": total_weeks,
-        "历史周区间": f"{week_labels[0]} ~ {week_labels[-1]}",
-        "模拟训练周区间": f"{week_labels[start_week_idx]} ~ {week_labels[end_week_idx]}",
-        "有效到货评估周数": max(0, end_week_idx - (start_week_idx + cfg.lead_time) + 1),
-        "对齐历史快照日期": matched_snap_date,
+        "历史观测窗口(周)": window_plan.lookback_weeks,
+        "历史观测区间": window_plan.lookback_range,
+        "海运预热区间": window_plan.warmup_range,
+        "有效评估区间": window_plan.eval_range,
+        "有效到货评估周数": window_plan.valid_eval_weeks,
+        "推荐快照周": f"{window_plan.target_snapshot_week} ({window_plan.target_snapshot_monday} ~ {window_plan.target_snapshot_sunday})",
+        "实际对齐快照日期": matched_snap_date,
+        "快照日期偏差(天)": snap_day_diff,
     }
 
     return PreparedDataset(
@@ -747,6 +844,7 @@ def prepare_dataset_from_uploads(
         start_week_idx=start_week_idx,
         end_week_idx=end_week_idx,
         matched_snapshot_date=matched_snap_date,
+        window_plan=window_plan,
         diagnostics=diagnostics,
     )
 
@@ -971,10 +1069,11 @@ class SingleSKUEnvironment:
         self.median_log_price = float(median_log_price)
         self.lagrangian = lagrangian
 
-        if start_idx > 0:
-            hist_slice = sku.new_orders[max(0, start_idx - cfg.lookback_weeks) : start_idx]
-        else:
-            hist_slice = sku.new_orders[: min(len(sku.new_orders), cfg.lookback_weeks)]
+        if start_idx < cfg.lookback_weeks:
+            raise ValueError(
+                f"start_idx ({start_idx}) must be >= lookback_weeks ({cfg.lookback_weeks}) for zero-padding observation."
+            )
+        hist_slice = sku.new_orders[start_idx - cfg.lookback_weeks : start_idx]
         self.baseline_weekly_demand = float(np.mean(hist_slice)) if len(hist_slice) > 0 else 0.0
 
         self.current_week_idx = start_idx
@@ -1056,16 +1155,8 @@ class SingleSKUEnvironment:
 
     def _build_observation(self, week_idx: int) -> Dict[str, Any]:
         hist_end = week_idx + 1
-        hist_start = max(0, hist_end - self.cfg.lookback_weeks)
-        raw_hist = self.sku.new_orders[hist_start:hist_end].copy()
-        if len(raw_hist) < self.cfg.lookback_weeks:
-            pad_len = self.cfg.lookback_weeks - len(raw_hist)
-            fill_val = float(np.mean(raw_hist)) if len(raw_hist) > 0 else 0.0
-            hist_window = np.concatenate(
-                [np.full(pad_len, fill_val, dtype=np.float64), raw_hist]
-            )
-        else:
-            hist_window = raw_hist
+        hist_start = hist_end - self.cfg.lookback_weeks
+        hist_window = self.sku.new_orders[hist_start:hist_end].copy()
         return {
             "sku_id": self.sku.sku_id,
             "week_idx": week_idx,
@@ -1503,7 +1594,7 @@ def predict_next_week_orders(
                 "下单金额差异(USD)": amt_diff,
                 "当前可用库存": round(sku.curr_available_in_hold, 2),
                 "在途+在产": round(sku.curr_in_transit + sku.curr_in_production, 2),
-                "近32周周均销量": hist_32_mean,
+                "观测窗口周均销量": hist_32_mean,
             }
         )
 
@@ -1586,6 +1677,7 @@ def train_and_predict(
     if not dataset.records:
         raise ValueError("没有符合筛选条件（PARENT + NORMAL/PHASING OUT + 完整一年历史数据）的物料，无法训练。")
 
+    cfg.lookback_weeks = dataset.window_plan.lookback_weeks
     t_start = time.perf_counter()
     if cfg.device == "auto":
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

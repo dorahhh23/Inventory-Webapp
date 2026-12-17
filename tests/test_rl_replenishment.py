@@ -8,6 +8,7 @@ import openpyxl
 from rl_replenishment import (
     RLReplenishmentConfig,
     export_rl_prediction_excel,
+    inspect_all_field_window_plan,
     prepare_dataset_from_uploads,
     train_and_predict,
 )
@@ -64,12 +65,12 @@ class RLReplenishmentTests(unittest.TestCase):
             "快照日期", "物料代码", "级别", "非限制库存", "未清订单", "当前可用库存", "在途数量", "在产数量",
         ]
         snap_rows = [
-            ["2026-01-16", "300001", "Central Wh. Parent", 500, 100, 400, 200, 300],
-            ["2026-01-16", "300002", "Central Wh. Parent", 800, 50, 750, 100, 150],
-            ["2026-01-16", "300003", "Central Wh. Parent", 300, 20, 280, 50, 50],
-            ["2026-01-16", "300004", "Central Wh. Parent", 200, 10, 190, 40, 60],
-            ["2026-01-16", "300006", "Central Wh. Parent", 100, 0, 100, 0, 0],
-            ["2026-01-16", "300007", "Central Wh. Parent", 120, 0, 120, 0, 0],
+            ["2026-07-12", "300001", "Central Wh. Parent", 500, 100, 400, 200, 300],
+            ["2026-07-12", "300002", "Central Wh. Parent", 800, 50, 750, 100, 150],
+            ["2026-07-12", "300003", "Central Wh. Parent", 300, 20, 280, 50, 50],
+            ["2026-07-12", "300004", "Central Wh. Parent", 200, 10, 190, 40, 60],
+            ["2026-07-12", "300006", "Central Wh. Parent", 100, 0, 100, 0, 0],
+            ["2026-07-12", "300007", "Central Wh. Parent", 120, 0, 120, 0, 0],
         ]
 
         af_top = [
@@ -130,6 +131,17 @@ class RLReplenishmentTests(unittest.TestCase):
             _build_price_csv(price_rows),
             "price.csv",
         )
+
+    def test_auto_window_plan_guarantees_8_eval_plus_15_lead_time_zero_padding(self):
+        _, _, af_b, af_n, _, _ = self._make_sample_inputs(as_xlsx=False)
+        plan = inspect_all_field_window_plan(af_b, af_n, lead_time=15, valid_eval_weeks=8)
+        self.assertEqual(plan.total_weeks, 49)
+        self.assertEqual(plan.lookback_weeks, 26)
+        self.assertEqual(plan.start_week_idx, 26)
+        self.assertEqual(plan.eval_start_week_idx, 41)
+        self.assertEqual(plan.end_week_idx - plan.eval_start_week_idx + 1, 8)
+        self.assertEqual(plan.target_snapshot_week, "2026-W28")
+        self.assertEqual(plan.target_snapshot_sunday, "2026-07-12")
 
     def test_strict_filtering_parent_status_full_year_and_price(self):
         snap_b, snap_n, af_b, af_n, prc_b, prc_n = self._make_sample_inputs(as_xlsx=False)

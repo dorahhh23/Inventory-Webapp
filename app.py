@@ -1139,15 +1139,15 @@ def _prepare_rl_dataset_cached(
     price_name: str,
     price_material_col: object,
     price_col: object,
-    lookback_weeks: int,
     lead_time: int,
+    valid_eval_weeks: int,
     cover_weeks: int,
 ):
     from rl_replenishment import RLReplenishmentConfig, prepare_dataset_from_uploads
 
     cfg = RLReplenishmentConfig(
-        lookback_weeks=lookback_weeks,
         lead_time=lead_time,
+        valid_eval_weeks=valid_eval_weeks,
         cover_weeks=cover_weeks,
     )
     return prepare_dataset_from_uploads(
@@ -1166,9 +1166,8 @@ def _prepare_rl_dataset_cached(
 def render_rl_replenishment_page() -> None:
     st.title("智能补货预测（RL）")
     st.caption(
-        "上传历史快照表、Replenishment Forecastint Report All Field 与价格表，"
-        "仅筛选产品状态为 NORMAL / PHASING OUT、级别为 PARENT、具备完整一年历史数据且有有效单价的物料，"
-        "以单价加权占资训练 PPO-Lagrangian 模型（Reward 从下一周开始计算）并导出公式算法 vs 新算法对比 Excel。"
+        "第一步上传全字段补货报表与价格表（必填），系统自动按“8周有效到货评估 + 15周海运期 + 剩余历史观测（零填充）”"
+        "计算所需历史快照日期；第二步上传对应日期的历史快照即可训练 PPO-Lagrangian 模型并导出对比 Excel。"
     )
 
     try:
@@ -1176,44 +1175,13 @@ def render_rl_replenishment_page() -> None:
             RLReplenishmentConfig,
             detect_price_table_columns,
             export_rl_prediction_excel,
+            inspect_all_field_window_plan,
             read_price_table,
             train_and_predict,
         )
     except ImportError as exc:
         st.error(f"缺少智能补货预测模块依赖（请先安装 requirements.txt，包含 torch）：{exc}")
         return
-
-    col1, col2, col3 = st.columns(3, gap="medium")
-    with col1:
-        with st.container(border=True):
-            st.markdown("#### 1. 历史快照文件")
-            snapshot_file = st.file_uploader(
-                "上传历史快照文件 (.xlsx / .csv)",
-                type=["xlsx", "xls", "csv"],
-                key="rl_snapshot_file",
-                label_visibility="collapsed",
-            )
-            st.caption("验证一年历史并提供模拟初始库存（非限制库存、未清订单、在途、在产）。")
-    with col2:
-        with st.container(border=True):
-            st.markdown("#### 2. 全字段补货报表")
-            all_field_file = st.file_uploader(
-                "上传 Replenishment Forecastint Report All Field (.xlsx / .csv)",
-                type=["xlsx", "xls", "csv"],
-                key="rl_all_field_file",
-                label_visibility="collapsed",
-            )
-            st.caption("需包含两行表头、级别、产品状态、产品组、周销量、当前库存及公式推荐量。")
-    with col3:
-        with st.container(border=True):
-            st.markdown("#### 3. 价格表（必填）")
-            price_file = st.file_uploader(
-                "上传价格表 (.xlsx / .csv)",
-                type=["xlsx", "xls", "csv"],
-                key="rl_price_file",
-                label_visibility="collapsed",
-            )
-            st.caption("用于单价权重（与论文一致的库存占资目标），支持自动识别物料代码与单价列。")
 
     with st.expander("模型训练与业务参数设置", expanded=False):
         p1, p2, p3, p4 = st.columns(4)
@@ -1229,8 +1197,8 @@ def render_rl_replenishment_page() -> None:
         )
 
         q1, q2, q3, q4 = st.columns(4)
-        lookback_weeks = int(
-            q1.number_input("历史观测窗口 (周)", min_value=12, max_value=45, value=32, step=1, key="rl_lookback")
+        valid_eval_weeks = int(
+            q1.number_input("有效到货评估周数", min_value=4, max_value=20, value=8, step=1, key="rl_valid_eval_weeks")
         )
         lead_time = int(
             q2.number_input("海运提前期 (周)", min_value=4, max_value=24, value=15, step=1, key="rl_lead_time")
@@ -1250,11 +1218,56 @@ def render_rl_replenishment_page() -> None:
             r2.slider("重要物料 (PA) 目标 FR", min_value=0.50, max_value=0.99, value=0.90, step=0.01, key="rl_fr_pa")
         )
 
-    if snapshot_file is None or all_field_file is None or price_file is None:
-        st.info("请同时上传历史快照文件、全字段补货报表和价格表（共 3 份文件）。上传完成后系统会自动识别价格列并执行物料筛选。")
+    st.markdown("### 第一步：上传全字段补货报表与价格表（必填）")
+    col_af, col_prc = st.columns(2, gap="large")
+    with col_af:
+        with st.container(border=True):
+            st.markdown("#### 1. 全字段补货报表（All Field）")
+            all_field_file = st.file_uploader(
+                "上传 Replenishment Forecastint Report All Field (.xlsx / .csv)",
+                type=["xlsx", "xls", "csv"],
+                key="rl_all_field_file",
+                label_visibility="collapsed",
+            )
+            st.caption("系统会自动读取周销量列并推算纯真实历史观测窗口及所需历史快照日期。")
+    with col_prc:
+        with st.container(border=True):
+            st.markdown("#### 2. 价格表（Price，必填）")
+            price_file = st.file_uploader(
+                "上传价格表 (.xlsx / .csv)",
+                type=["xlsx", "xls", "csv"],
+                key="rl_price_file",
+                label_visibility="collapsed",
+            )
+            st.caption("用于美元单价加权占资目标，支持自动识别物料代码与单价列。")
+
+    if all_field_file is None or price_file is None:
+        st.info("请先上传全字段补货报表和价格表。上传后系统会自动计算时间窗口并告知你需要下载哪一天的历史快照。")
         return
 
+    af_bytes = all_field_file.getvalue()
     price_bytes = price_file.getvalue()
+
+    # Auto-inspect All Field weekly window plan
+    af_sig = hashlib.sha256(
+        af_bytes + f"|{lead_time}|{valid_eval_weeks}".encode("utf-8")
+    ).hexdigest()[:16]
+    plan_key = f"rl_window_plan_{af_sig}"
+    if plan_key not in st.session_state:
+        with st.spinner("正在识别全字段补货报表的周销量时间窗口…"):
+            try:
+                st.session_state[plan_key] = inspect_all_field_window_plan(
+                    af_bytes,
+                    all_field_file.name,
+                    lead_time=lead_time,
+                    valid_eval_weeks=valid_eval_weeks,
+                )
+            except Exception as exc:
+                st.error(f"识别周销量窗口失败：{exc}")
+                return
+    plan = st.session_state[plan_key]
+
+    # Price column detection & confirmation
     price_file_id = hashlib.sha256(price_bytes).hexdigest()[:12]
     rl_price_df_key = f"rl_price_df_{price_file_id}"
     if rl_price_df_key not in st.session_state:
@@ -1292,7 +1305,7 @@ def render_rl_replenishment_page() -> None:
     decision = st.session_state.get(decision_key)
     if detected_price in price_columns and decision is None:
         confirm_detected_price_column(detected_price, decision_key)
-        st.info(f"已自动识别价格列“{detected_price}”，请在弹出的窗口中确认后继续筛选与训练。")
+        st.info(f"已自动识别价格列“{detected_price}”，请在弹出的窗口中确认后继续。")
         return
 
     if detected_price in price_columns and decision == "confirmed":
@@ -1318,13 +1331,39 @@ def render_rl_replenishment_page() -> None:
             return
         st.info(f"当前手动选择的价格列：{selected_price}")
 
+    # Show calculated window breakdown and exact required snapshot date
+    st.markdown("### 第二步：按推荐日期下载并上传历史快照文件")
+    w1, w2, w3, w4 = st.columns(4)
+    w1.metric("报表总周数", f"{plan.total_weeks} 周")
+    w2.metric("自动历史观测窗口（零填充）", f"{plan.lookback_weeks} 周", help=plan.lookback_range)
+    w3.metric("海运提前期预热", f"{plan.lead_time} 周", help=plan.warmup_range)
+    w4.metric("有效到货评估期", f"{plan.valid_eval_weeks} 周", help=plan.eval_range)
+
+    st.info(
+        f"**请下载并上传目标周 `{plan.target_snapshot_week}` 的历史快照文件**\n\n"
+        f"- 推荐快照日期：**`{plan.target_snapshot_sunday}`**（该周周日，或 `{plan.target_snapshot_monday}` ~ `{plan.target_snapshot_sunday}` 区间内任意一天）\n"
+        f"- 历史观测窗口（无填充）：`{plan.lookback_range}`（共 {plan.lookback_weeks} 周）\n"
+        f"- 海运预热期：`{plan.warmup_range}`（{plan.lead_time} 周） → 有效到货评估期：`{plan.eval_range}`（{plan.valid_eval_weeks} 周）"
+    )
+
+    with st.container(border=True):
+        st.markdown(f"#### 3. 历史快照文件（目标日期：{plan.target_snapshot_sunday} 前后）")
+        snapshot_file = st.file_uploader(
+            "上传历史快照文件 (.xlsx / .csv)",
+            type=["xlsx", "xls", "csv"],
+            key="rl_snapshot_file",
+            label_visibility="collapsed",
+        )
+
+    if snapshot_file is None:
+        return
+
     snap_bytes = snapshot_file.getvalue()
-    af_bytes = all_field_file.getvalue()
     data_sig = hashlib.sha256(
         snap_bytes
         + af_bytes
         + price_bytes
-        + f"|{selected_material}|{selected_price}|{lookback_weeks}|{lead_time}|{cover_weeks}".encode("utf-8")
+        + f"|{selected_material}|{selected_price}|{lead_time}|{valid_eval_weeks}|{cover_weeks}".encode("utf-8")
     ).hexdigest()
 
     prep_cache_key = "rl_prepared_dataset_cache"
@@ -1340,8 +1379,8 @@ def render_rl_replenishment_page() -> None:
                     price_file.name,
                     selected_material,
                     selected_price,
-                    lookback_weeks,
                     lead_time,
+                    valid_eval_weeks,
                     cover_weeks,
                 )
             except Exception as exc:
@@ -1353,7 +1392,18 @@ def render_rl_replenishment_page() -> None:
         prepared = st.session_state[prep_cache_key]
 
     diag = prepared.diagnostics
-    st.markdown("### 1. 物料筛选结果")
+    day_diff = diag.get("快照日期偏差(天)")
+    matched_date = diag.get("实际对齐快照日期")
+    if day_diff is not None:
+        if abs(day_diff) <= 7:
+            st.success(f"快照日期 `{matched_date}` 与推荐目标周 `{plan.target_snapshot_week}` 精准对齐（偏差 {day_diff:+d} 天）。")
+        else:
+            st.warning(
+                f"上传快照日期为 `{matched_date}`，与推荐日期 `{plan.target_snapshot_sunday}` 相差 {abs(day_diff)} 天。"
+                f"建议下载 `{plan.target_snapshot_monday}` ~ `{plan.target_snapshot_sunday}` 区间内的历史快照以保证初始库存精确对齐。"
+            )
+
+    st.markdown("### 第三步：物料筛选结果与模型训练")
     m_cols = st.columns(5)
     m_cols[0].metric("All Field 总行数", f"{diag['AllField总行数']:,}")
     m_cols[1].metric("Parent 行数", f"{diag['Parent行数']:,}")
@@ -1361,18 +1411,16 @@ def render_rl_replenishment_page() -> None:
     m_cols[3].metric("最终纳入物料数", f"{diag['最终纳入训练与预测物料数']:,}")
     m_cols[4].metric("其中重要物料 (PA)", f"{diag['重要物料(PA)数']:,}")
     st.caption(
-        f"历史周区间：{diag['历史周区间']}（共 {diag['周历史长度']} 周）｜"
-        f"模拟训练区间：{diag['模拟训练周区间']}（含 {diag['有效到货评估周数']} 周有效到货评估）｜"
-        f"对齐历史快照：{diag['对齐历史快照日期']}｜"
+        f"历史观测：{diag['历史观测区间']}（{diag['历史观测窗口(周)']} 周，零填充）｜"
+        f"海运预热：{diag['海运预热区间']}｜有效评估：{diag['有效评估区间']}（{diag['有效到货评估周数']} 周）｜"
         f"缺失历史快照剔除 {diag['缺失历史快照剔除数']:,} 个，周销量不完整剔除 {diag['周销量不完整剔除数']:,} 个，"
         f"价格缺失/无效剔除 {diag['价格缺失或无效剔除数']:,} 个。"
     )
 
     if diag["最终纳入训练与预测物料数"] == 0:
-        st.warning("当前两份文件没有交集物料满足筛选条件，请核对物料代码或上传完整的真实报表。")
+        st.warning("当前三份文件没有交集物料满足筛选条件，请核对物料代码或上传完整的真实报表。")
         return
 
-    st.markdown("### 2. 模型训练与补货预测")
     train_clicked = st.button("开始训练模型并生成补货预测", type="primary", use_container_width=False)
 
     result_key = "rl_training_result"
@@ -1381,8 +1429,9 @@ def render_rl_replenishment_page() -> None:
 
     if train_clicked:
         cfg = RLReplenishmentConfig(
-            lookback_weeks=lookback_weeks,
+            lookback_weeks=prepared.window_plan.lookback_weeks,
             lead_time=lead_time,
+            valid_eval_weeks=valid_eval_weeks,
             cover_weeks=cover_weeks,
             fr_target_normal=fr_target_normal,
             fr_target_important=fr_target_important,
@@ -1501,7 +1550,7 @@ def render_rl_replenishment_page() -> None:
                     "下单金额差异(USD)": "{:+,.2f}",
                     "当前可用库存": "{:,.2f}",
                     "在途+在产": "{:,.2f}",
-                    "近32周周均销量": "{:,.2f}",
+                    "观测窗口周均销量": "{:,.2f}",
                 },
                 na_rep="",
             ),
