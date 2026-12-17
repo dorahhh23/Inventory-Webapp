@@ -45,6 +45,7 @@ WEEK_COL_PATTERN = re.compile(r"^(?:(\d{4})['\-/\s]?[Ww]?(\d{1,2}))$")
 class RLReplenishmentConfig:
     important_stock_tier: str = "PA"
     clip_negative_sales_to_zero: bool = True
+    max_zero_sales_ratio: float = 0.90  # Exclude SKUs with >90% zero weekly sales across history
 
     lookback_weeks: int = 32  # Dynamically overridden from All Field length: total_weeks - (lead_time + valid_eval_weeks)
     lead_time: int = 15
@@ -688,6 +689,7 @@ def prepare_dataset_from_uploads(
     status_valid_rows = 0
     excluded_no_snapshot = 0
     excluded_incomplete_sales = 0
+    excluded_sparse_zero_sales = 0
     excluded_no_price = 0
     duplicate_skus_skipped = 0
 
@@ -723,6 +725,15 @@ def prepare_dataset_from_uploads(
             excluded_incomplete_sales += 1
             continue
 
+        raw_sales = np.array([float(v) for v in raw_weekly_opt], dtype=np.float64)
+        new_orders = np.maximum(0.0, raw_sales) if cfg.clip_negative_sales_to_zero else raw_sales.copy()
+
+        # Exclude ultra-sparse SKUs where > max_zero_sales_ratio (default 90%) of weekly sales are 0
+        zero_ratio = float(np.mean(new_orders <= 0.0))
+        if zero_ratio > cfg.max_zero_sales_ratio:
+            excluded_sparse_zero_sales += 1
+            continue
+
         # Must have a valid positive unit price in the uploaded Price table
         unit_price = price_lookup.get(sku_id)
         if unit_price is None or unit_price <= 0.0:
@@ -730,8 +741,6 @@ def prepare_dataset_from_uploads(
             continue
 
         seen_skus.add(sku_id)
-        raw_sales = np.array([float(v) for v in raw_weekly_opt], dtype=np.float64)
-        new_orders = np.maximum(0.0, raw_sales) if cfg.clip_negative_sales_to_zero else raw_sales.copy()
 
         init_total, init_reserved, init_transit, init_prod = snap_lookup[sku_id]
         init_available = init_total - init_reserved
@@ -821,6 +830,7 @@ def prepare_dataset_from_uploads(
         "Parent且Normal/PhasingOut行数": status_valid_rows,
         "缺失历史快照剔除数": excluded_no_snapshot,
         "周销量不完整剔除数": excluded_incomplete_sales,
+        "高零销量(>90%)剔除数": excluded_sparse_zero_sales,
         "价格缺失或无效剔除数": excluded_no_price,
         "价格冲突(取中位数)数": price_conflicts,
         "重复物料跳过数": duplicate_skus_skipped,

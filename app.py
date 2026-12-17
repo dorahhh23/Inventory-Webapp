@@ -1142,6 +1142,7 @@ def _prepare_rl_dataset_cached(
     lead_time: int,
     valid_eval_weeks: int,
     cover_weeks: int,
+    max_zero_sales_ratio: float,
 ):
     from rl_replenishment import RLReplenishmentConfig, prepare_dataset_from_uploads
 
@@ -1149,6 +1150,7 @@ def _prepare_rl_dataset_cached(
         lead_time=lead_time,
         valid_eval_weeks=valid_eval_weeks,
         cover_weeks=cover_weeks,
+        max_zero_sales_ratio=max_zero_sales_ratio,
     )
     return prepare_dataset_from_uploads(
         snapshot_bytes=snapshot_bytes,
@@ -1210,12 +1212,15 @@ def render_rl_replenishment_page() -> None:
             q4.number_input("随机种子", min_value=0, max_value=99999, value=42, step=1, key="rl_seed")
         )
 
-        r1, r2 = st.columns(2)
+        r1, r2, r3 = st.columns(3)
         fr_target_normal = float(
             r1.slider("普通物料目标 FR", min_value=0.50, max_value=0.99, value=0.80, step=0.01, key="rl_fr_norm")
         )
         fr_target_important = float(
             r2.slider("重要物料 (PA) 目标 FR", min_value=0.50, max_value=0.99, value=0.90, step=0.01, key="rl_fr_pa")
+        )
+        max_zero_sales_ratio = float(
+            r3.slider("历史周零销量占比上限", min_value=0.50, max_value=1.00, value=0.90, step=0.05, key="rl_max_zero_ratio")
         )
 
     st.markdown("### 第一步：上传全字段补货报表与价格表（必填）")
@@ -1363,7 +1368,7 @@ def render_rl_replenishment_page() -> None:
         snap_bytes
         + af_bytes
         + price_bytes
-        + f"|{selected_material}|{selected_price}|{lead_time}|{valid_eval_weeks}|{cover_weeks}".encode("utf-8")
+        + f"|{selected_material}|{selected_price}|{lead_time}|{valid_eval_weeks}|{cover_weeks}|{max_zero_sales_ratio}".encode("utf-8")
     ).hexdigest()
 
     prep_cache_key = "rl_prepared_dataset_cache"
@@ -1382,6 +1387,7 @@ def render_rl_replenishment_page() -> None:
                     lead_time,
                     valid_eval_weeks,
                     cover_weeks,
+                    max_zero_sales_ratio,
                 )
             except Exception as exc:
                 st.error(f"数据解析或筛选失败：{exc}")
@@ -1414,6 +1420,7 @@ def render_rl_replenishment_page() -> None:
         f"历史观测：{diag['历史观测区间']}（{diag['历史观测窗口(周)']} 周，零填充）｜"
         f"海运预热：{diag['海运预热区间']}｜有效评估：{diag['有效评估区间']}（{diag['有效到货评估周数']} 周）｜"
         f"缺失历史快照剔除 {diag['缺失历史快照剔除数']:,} 个，周销量不完整剔除 {diag['周销量不完整剔除数']:,} 个，"
+        f"高零销量(>{max_zero_sales_ratio:.0%})剔除 {diag['高零销量(>90%)剔除数']:,} 个，"
         f"价格缺失/无效剔除 {diag['价格缺失或无效剔除数']:,} 个。"
     )
 
@@ -1429,6 +1436,7 @@ def render_rl_replenishment_page() -> None:
 
     if train_clicked:
         cfg = RLReplenishmentConfig(
+            max_zero_sales_ratio=max_zero_sales_ratio,
             lookback_weeks=prepared.window_plan.lookback_weeks,
             lead_time=lead_time,
             valid_eval_weeks=valid_eval_weeks,
