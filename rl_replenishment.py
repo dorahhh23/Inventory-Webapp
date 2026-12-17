@@ -83,7 +83,7 @@ class RLReplenishmentConfig:
     entropy_coef: float = 0.005
     max_grad_norm: float = 0.5
     max_demand_multiplier: float = 5.0
-    num_iterations: int = 60
+    num_iterations: int = 80
     skus_per_iter: int = 64
     eval_interval: int = 5
     mask_unlanded_actions: bool = True
@@ -1134,13 +1134,16 @@ def extract_state_features(
     hist = np.asarray(obs["hist_new_orders"], dtype=np.float32)
     hist_mean = float(np.mean(hist)) if len(hist) > 0 else 0.0
     hist_std = float(np.std(hist)) if len(hist) > 0 else 0.0
-    demand_scale = max(hist_mean, 1.0)
+    # Use actual hist_mean as demand_scale (0.0 for zero-demand SKUs so we never
+    # hallucinate 1 unit/week demand on dormant high-price items).
+    demand_scale = max(hist_mean, 0.0)
+    safe_scale = max(demand_scale, 1e-2)
 
-    log_denom = max(math.log1p(demand_scale), 1e-6)
-    ch_norm = hist / demand_scale
-    ch_log = np.log1p(hist) / log_denom
+    log_denom = max(math.log1p(safe_scale), 0.1)
+    ch_norm = np.clip(hist / safe_scale, 0.0, 20.0)
+    ch_log = np.log1p(np.maximum(0.0, hist)) / log_denom
     ch_zero = (hist <= 0.0).astype(np.float32)
-    ch_zscore = (hist - hist_mean) / (hist_std + 1.0)
+    ch_zscore = np.clip((hist - hist_mean) / (hist_std + 1e-2), -10.0, 10.0)
     seq_feat = np.stack([ch_norm, ch_log, ch_zero, ch_zscore], axis=-1).astype(np.float32)
 
     pipeline = np.asarray(obs["pipeline_arrivals"], dtype=np.float32)

@@ -1219,7 +1219,7 @@ def render_rl_replenishment_page() -> None:
         p1, p2, p3, p4 = st.columns(4)
         seq_encoder = p1.selectbox("序列编码器", ["cnn", "gru"], index=0, key="rl_seq_encoder")
         num_iterations = int(
-            p2.number_input("训练迭代轮数", min_value=5, max_value=300, value=60, step=5, key="rl_iters")
+            p2.number_input("训练迭代轮数", min_value=5, max_value=300, value=80, step=5, key="rl_iters")
         )
         skus_per_iter = int(
             p3.number_input("每轮采样 SKU 数", min_value=8, max_value=256, value=64, step=8, key="rl_skus_per_iter")
