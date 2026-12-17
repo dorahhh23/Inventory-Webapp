@@ -29,6 +29,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributions import Normal
 
+from inventory_structure_analysis import InventoryStructureAnalyzer
+
 
 ALLOWED_PRODUCT_STATUSES = {"NORMAL", "PHASING OUT", "PHASINGOUT"}
 ALLOWED_LEVELS = {"PARENT"}
@@ -413,16 +415,81 @@ def _compute_company_formula_fallback(
     return float(max(0.0, inventory_months * avg_monthly - (available_in_hold + pipeline_sum)))
 
 
+def read_price_table(file_bytes: bytes, filename: str) -> pd.DataFrame:
+    """Read a price table (.xlsx/.xls/.csv) using the same logic as InventoryStructureAnalyzer."""
+    lower = filename.lower()
+    if lower.endswith(".csv"):
+        last_err: Optional[Exception] = None
+        for encoding in ("utf-8-sig", "utf-8", "gb18030", "gbk", "latin1"):
+            try:
+                return pd.read_csv(io.BytesIO(file_bytes), dtype=str, encoding=encoding)
+            except Exception as exc:
+                last_err = exc
+        raise ValueError(f"无法读取价格 CSV 文件 {filename}：{last_err}")
+    if lower.endswith((".xlsx", ".xls")):
+        return InventoryStructureAnalyzer().read_price_excel(io.BytesIO(file_bytes))
+    raise ValueError(f"不支持的价格表格式：{filename}（请上传 .xlsx 或 .csv 文件）")
+
+
+def detect_price_table_columns(price_df: pd.DataFrame) -> Tuple[Optional[object], Optional[object]]:
+    """Auto-detect (material_code_col, unit_price_col) from a price table."""
+    return InventoryStructureAnalyzer().detect_price_columns(price_df)
+
+
+def build_price_lookup(
+    price_df: pd.DataFrame,
+    material_col: object,
+    price_col: object,
+) -> Tuple[Dict[str, float], int]:
+    """Build material_code -> positive unit price (USD) mapping; returns (lookup, conflict_count)."""
+    if material_col not in price_df.columns or price_col not in price_df.columns:
+        raise ValueError("价格表中未找到指定的物料代码列或单价列。")
+
+    grouped_vals: Dict[str, List[float]] = {}
+    for raw_sku, raw_price in zip(price_df[material_col].tolist(), price_df[price_col].tolist()):
+        code = _normalize_material_code(raw_sku)
+        if not code:
+            continue
+        val = _to_optional_float(raw_price)
+        if val is None or val <= 0.0:
+            continue
+        grouped_vals.setdefault(code, []).append(float(val))
+
+    lookup: Dict[str, float] = {}
+    conflicts = 0
+    for code, vals in grouped_vals.items():
+        uniq = sorted(set(round(v, 6) for v in vals))
+        if len(uniq) > 1:
+            conflicts += 1
+            lookup[code] = float(np.median(vals))
+        else:
+            lookup[code] = float(vals[0])
+    return lookup, conflicts
+
+
 def prepare_dataset_from_uploads(
     snapshot_bytes: bytes,
     snapshot_filename: str,
     all_field_bytes: bytes,
     all_field_filename: str,
     cfg: RLReplenishmentConfig,
+    price_bytes: bytes,
+    price_filename: str,
+    price_material_col: Optional[object] = None,
+    price_col: Optional[object] = None,
 ) -> PreparedDataset:
-    """Parse both uploaded files, filter eligible SKUs, and build aligned SKUTrainingRecords."""
+    """Parse all three uploaded files (Snapshot, All Field, Price), filter eligible SKUs,
+    and build aligned SKUTrainingRecords weighted by real unit prices."""
     snap_df = read_grouped_table(snapshot_bytes, snapshot_filename)
     all_df = read_grouped_table(all_field_bytes, all_field_filename)
+    price_df = read_price_table(price_bytes, price_filename)
+
+    det_mat, det_price = detect_price_table_columns(price_df)
+    mat_col = price_material_col if price_material_col is not None else det_mat
+    prc_col = price_col if price_col is not None else det_price
+    if mat_col is None or prc_col is None:
+        raise ValueError("无法自动识别价格表中的物料代码列或单价列，请在页面中手动选择。")
+    price_lookup, price_conflicts = build_price_lookup(price_df, mat_col, prc_col)
 
     # --- Detect columns in File 2 (Replenishment Forecastint Report All Field) ---
     af_cols = list(all_df.columns)
@@ -527,6 +594,7 @@ def prepare_dataset_from_uploads(
     status_valid_rows = 0
     excluded_no_snapshot = 0
     excluded_incomplete_sales = 0
+    excluded_no_price = 0
     duplicate_skus_skipped = 0
 
     seen_skus: set[str] = set()
@@ -559,6 +627,12 @@ def prepare_dataset_from_uploads(
         raw_weekly_opt = [_to_optional_float(row[c]) for c in weekly_cols]
         if any(v is None for v in raw_weekly_opt):
             excluded_incomplete_sales += 1
+            continue
+
+        # Must have a valid positive unit price in the uploaded Price table
+        unit_price = price_lookup.get(sku_id)
+        if unit_price is None or unit_price <= 0.0:
+            excluded_no_price += 1
             continue
 
         seen_skus.add(sku_id)
@@ -626,7 +700,7 @@ def prepare_dataset_from_uploads(
                 stock_grade=stock_grade,
                 inventory_months=inv_months,
                 is_important=is_important,
-                unit_value=1.0,
+                unit_value=float(unit_price),
                 pack_qty=pack_qty,
                 week_labels=week_labels,
                 new_orders=new_orders,
@@ -653,6 +727,8 @@ def prepare_dataset_from_uploads(
         "Parent且Normal/PhasingOut行数": status_valid_rows,
         "缺失历史快照剔除数": excluded_no_snapshot,
         "周销量不完整剔除数": excluded_incomplete_sales,
+        "价格缺失或无效剔除数": excluded_no_price,
+        "价格冲突(取中位数)数": price_conflicts,
         "重复物料跳过数": duplicate_skus_skipped,
         "最终纳入训练与预测物料数": len(records),
         "重要物料(PA)数": sum(r.is_important for r in records),
@@ -1397,6 +1473,10 @@ def predict_next_week_orders(
         formula_order = round(max(0.0, sku.formula_order_qty), 2)
         diff = round(rl_order - formula_order, 2)
         diff_ratio = (diff / formula_order) if formula_order > 0 else np.nan
+        unit_price = round(float(sku.unit_value), 4)
+        formula_amt = round(formula_order * sku.unit_value, 2)
+        rl_amt = round(rl_order * sku.unit_value, 2)
+        amt_diff = round(rl_amt - formula_amt, 2)
         hist_32_mean = round(float(np.mean(sku.new_orders[-cfg.lookback_weeks :])), 2)
 
         rows.append(
@@ -1407,10 +1487,14 @@ def predict_next_week_orders(
                 "产品组描述": sku.product_group_desc,
                 "产品状态": sku.product_status,
                 "库存等级": sku.stock_tier,
+                "单价(USD)": unit_price,
                 "公式算法下单量": formula_order,
                 "新算法下单量": rl_order,
                 "下单量差异(新-公式)": diff,
                 "差异比例": diff_ratio,
+                "公式算法下单金额(USD)": formula_amt,
+                "新算法下单金额(USD)": rl_amt,
+                "下单金额差异(USD)": amt_diff,
                 "当前可用库存": round(sku.curr_available_in_hold, 2),
                 "在途+在产": round(sku.curr_in_transit + sku.curr_in_production, 2),
                 "近32周周均销量": hist_32_mean,
@@ -1429,7 +1513,18 @@ def predict_next_week_orders(
 def build_group_summary(pred_df: pd.DataFrame) -> pd.DataFrame:
     if pred_df.empty:
         return pd.DataFrame(
-            columns=["产品组", "产品组描述", "物料数", "公式算法下单量", "新算法下单量", "下单量差异(新-公式)", "差异比例"]
+            columns=[
+                "产品组",
+                "产品组描述",
+                "物料数",
+                "公式算法下单量",
+                "新算法下单量",
+                "下单量差异(新-公式)",
+                "差异比例",
+                "公式算法下单金额(USD)",
+                "新算法下单金额(USD)",
+                "下单金额差异(USD)",
+            ]
         )
     grouped = (
         pred_df.groupby(["产品组", "产品组描述"], as_index=False)
@@ -1437,6 +1532,14 @@ def build_group_summary(pred_df: pd.DataFrame) -> pd.DataFrame:
             物料数=("物料", "count"),
             公式算法下单量=("公式算法下单量", "sum"),
             新算法下单量=("新算法下单量", "sum"),
+            公式算法下单金额=("公式算法下单金额(USD)", "sum"),
+            新算法下单金额=("新算法下单金额(USD)", "sum"),
+        )
+        .rename(
+            columns={
+                "公式算法下单金额": "公式算法下单金额(USD)",
+                "新算法下单金额": "新算法下单金额(USD)",
+            }
         )
     )
     grouped["公式算法下单量"] = grouped["公式算法下单量"].round(2)
@@ -1447,7 +1550,25 @@ def build_group_summary(pred_df: pd.DataFrame) -> pd.DataFrame:
         grouped["下单量差异(新-公式)"] / grouped["公式算法下单量"],
         np.nan,
     )
-    return grouped.sort_values(by="公式算法下单量", ascending=False).reset_index(drop=True)
+    grouped["公式算法下单金额(USD)"] = grouped["公式算法下单金额(USD)"].round(2)
+    grouped["新算法下单金额(USD)"] = grouped["新算法下单金额(USD)"].round(2)
+    grouped["下单金额差异(USD)"] = (
+        grouped["新算法下单金额(USD)"] - grouped["公式算法下单金额(USD)"]
+    ).round(2)
+    return grouped[
+        [
+            "产品组",
+            "产品组描述",
+            "物料数",
+            "公式算法下单量",
+            "新算法下单量",
+            "下单量差异(新-公式)",
+            "差异比例",
+            "公式算法下单金额(USD)",
+            "新算法下单金额(USD)",
+            "下单金额差异(USD)",
+        ]
+    ].sort_values(by="公式算法下单金额(USD)", ascending=False).reset_index(drop=True)
 
 
 def train_and_predict(
@@ -1868,7 +1989,16 @@ def export_rl_prediction_excel(result: TrainingAndPredictionResult) -> bytes:
         percent_cols={"差异比例"},
         int_cols=set(),
         add_total_row=True,
-        total_sum_cols={"公式算法下单量", "新算法下单量", "下单量差异(新-公式)", "当前可用库存", "在途+在产"},
+        total_sum_cols={
+            "公式算法下单量",
+            "新算法下单量",
+            "下单量差异(新-公式)",
+            "公式算法下单金额(USD)",
+            "新算法下单金额(USD)",
+            "下单金额差异(USD)",
+            "当前可用库存",
+            "在途+在产",
+        },
     )
 
     # Sheet 2: 产品组汇总
@@ -1879,7 +2009,15 @@ def export_rl_prediction_excel(result: TrainingAndPredictionResult) -> bytes:
         percent_cols={"差异比例"},
         int_cols={"物料数"},
         add_total_row=True,
-        total_sum_cols={"物料数", "公式算法下单量", "新算法下单量", "下单量差异(新-公式)"},
+        total_sum_cols={
+            "物料数",
+            "公式算法下单量",
+            "新算法下单量",
+            "下单量差异(新-公式)",
+            "公式算法下单金额(USD)",
+            "新算法下单金额(USD)",
+            "下单金额差异(USD)",
+        },
     )
 
     # Sheet 3: 训练摘要与参数

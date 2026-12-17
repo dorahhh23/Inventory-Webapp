@@ -4,7 +4,6 @@ import io
 import unittest
 
 import openpyxl
-import pandas as pd
 
 from rl_replenishment import (
     RLReplenishmentConfig,
@@ -35,6 +34,25 @@ def _build_two_row_xlsx(header_top: list[str], header_sub: list[str], rows: list
     return out.getvalue()
 
 
+def _build_price_csv(rows: list[list[object]]) -> bytes:
+    buf = io.StringIO()
+    buf.write("物料代码,价格\n")
+    for r in rows:
+        buf.write(",".join("" if v is None else str(v) for v in r) + "\n")
+    return buf.getvalue().encode("utf-8-sig")
+
+
+def _build_price_xlsx(rows: list[list[object]]) -> bytes:
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["物料代码", "价格"])
+    for r in rows:
+        ws.append(r)
+    out = io.BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+
 class RLReplenishmentTests(unittest.TestCase):
     def _make_sample_inputs(self, as_xlsx: bool = False):
         week_cols = [f"2026'{w}" for w in range(3, 52)]  # 49 weeks
@@ -51,6 +69,7 @@ class RLReplenishmentTests(unittest.TestCase):
             ["2026-01-16", "300003", "Central Wh. Parent", 300, 20, 280, 50, 50],
             ["2026-01-16", "300004", "Central Wh. Parent", 200, 10, 190, 40, 60],
             ["2026-01-16", "300006", "Central Wh. Parent", 100, 0, 100, 0, 0],
+            ["2026-01-16", "300007", "Central Wh. Parent", 120, 0, 120, 0, 0],
         ]
 
         af_top = [
@@ -67,9 +86,9 @@ class RLReplenishmentTests(unittest.TestCase):
         sales_incomplete = [50] * (len(week_cols) - 1) + [None]
 
         af_rows = [
-            # Eligible: PARENT + NORMAL + in snapshot + full weekly sales
+            # Eligible: PARENT + NORMAL + in snapshot + full weekly sales + valid price
             ["300001", "Camera A", "Parent", "Normal", "01", "经销IP", "RA", 6, *sales_full, 420, 300, 50, 250, 120, 180],
-            # Eligible: PARENT + PHASING OUT + PA (important) + in snapshot + full weekly sales
+            # Eligible: PARENT + PHASING OUT + PA (important) + in snapshot + full weekly sales + valid price
             ["300002", "Alarm B", "Parent", "Phasing out", "10", "Alarm", "PA", 6, *sales_full, 610, 200, 20, 180, 80, 100],
             # Excluded: Son level
             ["300001", "Camera A Son", "Son", "Normal", "01", "经销IP", "RA", 6, *sales_full, 420, 300, 50, 250, 120, 180],
@@ -79,8 +98,19 @@ class RLReplenishmentTests(unittest.TestCase):
             ["300005", "New Launch", "Parent", "Normal", "22", "HDD", "RA", 6, *sales_full, 900, 100, 0, 100, 0, 0],
             # Excluded: incomplete weekly sales (None in last week)
             ["300004", "Incomplete SKU", "Parent", "Normal", "16", "Bracket", "RB", 5, *sales_incomplete, 150, 100, 0, 100, 0, 0],
-            # Eligible: another PARENT + NORMAL to give 3 valid SKUs
+            # Eligible: another PARENT + NORMAL + valid price
             ["300006", "Switch C", "PARENT", "NORMAL", "13", "数通", "RB", 5, *sales_full, 310, 150, 30, 120, 50, 50],
+            # Excluded: missing price in price table
+            ["300007", "No Price SKU", "Parent", "Normal", "13", "数通", "RB", 5, *sales_full, 200, 100, 0, 100, 0, 0],
+        ]
+
+        price_rows = [
+            ["300001", 45.5],
+            ["300002", 120.0],
+            ["300003", 80.0],
+            ["300004", 12.0],
+            ["300005", 60.0],
+            ["300006", 32.0],
         ]
 
         if as_xlsx:
@@ -89,30 +119,38 @@ class RLReplenishmentTests(unittest.TestCase):
                 "snapshot.xlsx",
                 _build_two_row_xlsx(af_top, af_sub, af_rows),
                 "all_field.xlsx",
+                _build_price_xlsx(price_rows),
+                "price.xlsx",
             )
         return (
             _build_two_row_csv(snap_top, snap_sub, snap_rows),
             "snapshot.csv",
             _build_two_row_csv(af_top, af_sub, af_rows),
             "all_field.csv",
+            _build_price_csv(price_rows),
+            "price.csv",
         )
 
-    def test_strict_filtering_parent_status_and_full_year_history(self):
-        snap_b, snap_n, af_b, af_n = self._make_sample_inputs(as_xlsx=False)
+    def test_strict_filtering_parent_status_full_year_and_price(self):
+        snap_b, snap_n, af_b, af_n, prc_b, prc_n = self._make_sample_inputs(as_xlsx=False)
         cfg = RLReplenishmentConfig(lookback_weeks=32, lead_time=15, cover_weeks=4)
-        ds = prepare_dataset_from_uploads(snap_b, snap_n, af_b, af_n, cfg)
+        ds = prepare_dataset_from_uploads(
+            snap_b, snap_n, af_b, af_n, cfg, price_bytes=prc_b, price_filename=prc_n
+        )
 
         sku_ids = [r.sku_id for r in ds.records]
         self.assertEqual(sku_ids, ["300001", "300002", "300006"])
-        self.assertEqual(ds.diagnostics["Parent行数"], 6)
-        self.assertEqual(ds.diagnostics["Parent且Normal/PhasingOut行数"], 5)
+        self.assertEqual([r.unit_value for r in ds.records], [45.5, 120.0, 32.0])
+        self.assertEqual(ds.diagnostics["Parent行数"], 7)
+        self.assertEqual(ds.diagnostics["Parent且Normal/PhasingOut行数"], 6)
         self.assertEqual(ds.diagnostics["缺失历史快照剔除数"], 1)
         self.assertEqual(ds.diagnostics["周销量不完整剔除数"], 1)
+        self.assertEqual(ds.diagnostics["价格缺失或无效剔除数"], 1)
         self.assertEqual(ds.diagnostics["最终纳入训练与预测物料数"], 3)
         self.assertEqual(ds.diagnostics["重要物料(PA)数"], 1)
 
     def test_end_to_end_train_predict_and_excel_export_xlsx(self):
-        snap_b, snap_n, af_b, af_n = self._make_sample_inputs(as_xlsx=True)
+        snap_b, snap_n, af_b, af_n, prc_b, prc_n = self._make_sample_inputs(as_xlsx=True)
         cfg = RLReplenishmentConfig(
             lookback_weeks=32,
             lead_time=15,
@@ -122,15 +160,17 @@ class RLReplenishmentTests(unittest.TestCase):
             eval_interval=1,
             seed=7,
         )
-        ds = prepare_dataset_from_uploads(snap_b, snap_n, af_b, af_n, cfg)
+        ds = prepare_dataset_from_uploads(
+            snap_b, snap_n, af_b, af_n, cfg, price_bytes=prc_b, price_filename=prc_n
+        )
         result = train_and_predict(ds, cfg)
 
         # Next-week reward must produce non-zero episode rewards immediately
         self.assertEqual(len(result.training_log_df), 3)
         self.assertTrue((result.training_log_df["train_mean_ep_reward"] != 0.0).all())
 
-        # Predictions must include required comparison columns
-        for col in ("物料", "产品组", "公式算法下单量", "新算法下单量"):
+        # Predictions must include required comparison & USD columns
+        for col in ("物料", "产品组", "单价(USD)", "公式算法下单量", "新算法下单量", "公式算法下单金额(USD)", "新算法下单金额(USD)"):
             self.assertIn(col, result.predictions_df.columns)
         self.assertEqual(len(result.predictions_df), 3)
         self.assertTrue((result.predictions_df["新算法下单量"] >= 0.0).all())
@@ -142,11 +182,8 @@ class RLReplenishmentTests(unittest.TestCase):
 
         ws1 = wb["补货预测汇总"]
         headers = [cell.value for cell in ws1[1]]
-        self.assertIn("物料", headers)
-        self.assertIn("产品组", headers)
-        self.assertIn("公式算法下单量", headers)
-        self.assertIn("新算法下单量", headers)
-        # 1 header + 3 data rows + 1 total row = 5 rows
+        for col in ("物料", "产品组", "单价(USD)", "公式算法下单量", "新算法下单量", "公式算法下单金额(USD)", "新算法下单金额(USD)"):
+            self.assertIn(col, headers)
         self.assertEqual(ws1.max_row, 5)
         self.assertEqual(ws1.cell(row=5, column=1).value, "合计")
 

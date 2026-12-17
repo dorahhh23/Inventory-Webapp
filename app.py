@@ -1135,6 +1135,10 @@ def _prepare_rl_dataset_cached(
     snapshot_name: str,
     all_field_bytes: bytes,
     all_field_name: str,
+    price_bytes: bytes,
+    price_name: str,
+    price_material_col: object,
+    price_col: object,
     lookback_weeks: int,
     lead_time: int,
     cover_weeks: int,
@@ -1152,48 +1156,64 @@ def _prepare_rl_dataset_cached(
         all_field_bytes=all_field_bytes,
         all_field_filename=all_field_name,
         cfg=cfg,
+        price_bytes=price_bytes,
+        price_filename=price_name,
+        price_material_col=price_material_col,
+        price_col=price_col,
     )
 
 
 def render_rl_replenishment_page() -> None:
     st.title("智能补货预测（RL）")
     st.caption(
-        "上传历史快照表与 Replenishment Forecastint Report All Field，"
-        "仅筛选产品状态为 NORMAL / PHASING OUT、级别为 PARENT 且有完整一年历史数据的物料，"
-        "直接训练 PPO-Lagrangian 模型（Reward 从下一周开始计算）并导出公式算法 vs 新算法下单量对比 Excel。"
+        "上传历史快照表、Replenishment Forecastint Report All Field 与价格表，"
+        "仅筛选产品状态为 NORMAL / PHASING OUT、级别为 PARENT、具备完整一年历史数据且有有效单价的物料，"
+        "以单价加权占资训练 PPO-Lagrangian 模型（Reward 从下一周开始计算）并导出公式算法 vs 新算法对比 Excel。"
     )
 
     try:
         from rl_replenishment import (
             RLReplenishmentConfig,
+            detect_price_table_columns,
             export_rl_prediction_excel,
+            read_price_table,
             train_and_predict,
         )
     except ImportError as exc:
         st.error(f"缺少智能补货预测模块依赖（请先安装 requirements.txt，包含 torch）：{exc}")
         return
 
-    col1, col2 = st.columns(2, gap="large")
+    col1, col2, col3 = st.columns(3, gap="medium")
     with col1:
         with st.container(border=True):
-            st.markdown("#### 1. 历史快照文件（Snapshot）")
+            st.markdown("#### 1. 历史快照文件")
             snapshot_file = st.file_uploader(
                 "上传历史快照文件 (.xlsx / .csv)",
                 type=["xlsx", "xls", "csv"],
                 key="rl_snapshot_file",
                 label_visibility="collapsed",
             )
-            st.caption("用于验证完整一年历史数据并提供训练模拟初始库存（非限制库存、未清订单、在途、在产）。")
+            st.caption("验证一年历史并提供模拟初始库存（非限制库存、未清订单、在途、在产）。")
     with col2:
         with st.container(border=True):
-            st.markdown("#### 2. 全字段补货报表（All Field）")
+            st.markdown("#### 2. 全字段补货报表")
             all_field_file = st.file_uploader(
                 "上传 Replenishment Forecastint Report All Field (.xlsx / .csv)",
                 type=["xlsx", "xls", "csv"],
                 key="rl_all_field_file",
                 label_visibility="collapsed",
             )
-            st.caption("需包含两行表头、级别、产品状态、产品组、完整历史周销量、当前库存及公式推荐下单量。")
+            st.caption("需包含两行表头、级别、产品状态、产品组、周销量、当前库存及公式推荐量。")
+    with col3:
+        with st.container(border=True):
+            st.markdown("#### 3. 价格表（必填）")
+            price_file = st.file_uploader(
+                "上传价格表 (.xlsx / .csv)",
+                type=["xlsx", "xls", "csv"],
+                key="rl_price_file",
+                label_visibility="collapsed",
+            )
+            st.caption("用于单价权重（与论文一致的库存占资目标），支持自动识别物料代码与单价列。")
 
     with st.expander("模型训练与业务参数设置", expanded=False):
         p1, p2, p3, p4 = st.columns(4)
@@ -1230,25 +1250,96 @@ def render_rl_replenishment_page() -> None:
             r2.slider("重要物料 (PA) 目标 FR", min_value=0.50, max_value=0.99, value=0.90, step=0.01, key="rl_fr_pa")
         )
 
-    if snapshot_file is None or all_field_file is None:
-        st.info("请先上传以上两个文件。上传完成后系统会自动执行物料筛选并展示可训练物料统计。")
+    if snapshot_file is None or all_field_file is None or price_file is None:
+        st.info("请同时上传历史快照文件、全字段补货报表和价格表（共 3 份文件）。上传完成后系统会自动识别价格列并执行物料筛选。")
         return
+
+    price_bytes = price_file.getvalue()
+    price_file_id = hashlib.sha256(price_bytes).hexdigest()[:12]
+    rl_price_df_key = f"rl_price_df_{price_file_id}"
+    if rl_price_df_key not in st.session_state:
+        try:
+            st.session_state[rl_price_df_key] = read_price_table(price_bytes, price_file.name)
+        except Exception as exc:
+            st.error(f"价格表读取失败：{exc}")
+            return
+    price_df = st.session_state[rl_price_df_key]
+    price_columns = list(price_df.columns)
+    if not price_columns:
+        st.error("价格表没有可用字段。")
+        return
+
+    detected_material, detected_price = detect_price_table_columns(price_df)
+    decision_key = f"rl_price_decision_{price_file_id}"
+    manual_price_key = f"rl_manual_price_{price_file_id}"
+    manual_material_key = f"rl_manual_material_{price_file_id}"
+
+    if detected_material in price_columns:
+        selected_material = detected_material
+        st.caption(f"价格表物料代码列：{selected_material}（自动识别）")
+    else:
+        st.warning("无法自动识别价格表中的物料代码列，请手动选择。")
+        selected_material = st.selectbox(
+            "价格表物料代码列",
+            [None, *price_columns],
+            index=0,
+            key=manual_material_key,
+            format_func=lambda value: "请选择物料代码列" if value is None else str(value),
+        )
+        if selected_material is None:
+            return
+
+    decision = st.session_state.get(decision_key)
+    if detected_price in price_columns and decision is None:
+        confirm_detected_price_column(detected_price, decision_key)
+        st.info(f"已自动识别价格列“{detected_price}”，请在弹出的窗口中确认后继续筛选与训练。")
+        return
+
+    if detected_price in price_columns and decision == "confirmed":
+        selected_price = detected_price
+        c_ok, c_chg = st.columns([3, 1])
+        c_ok.success(f"已确认价格列：{selected_price}")
+        if c_chg.button("改为手动选择", key=f"rl_change_price_{price_file_id}", use_container_width=True):
+            st.session_state[decision_key] = "manual"
+            st.rerun()
+    else:
+        if detected_price not in price_columns:
+            st.warning("无法自动识别价格列，请手动选择价格列后再继续。")
+        else:
+            st.warning(f"自动识别的“{detected_price}”列未被确认，请手动选择正确的价格列。")
+        selected_price = st.selectbox(
+            "价格表单价列",
+            [None, *price_columns],
+            index=0,
+            key=manual_price_key,
+            format_func=lambda value: "请选择价格列" if value is None else str(value),
+        )
+        if selected_price is None:
+            return
+        st.info(f"当前手动选择的价格列：{selected_price}")
 
     snap_bytes = snapshot_file.getvalue()
     af_bytes = all_field_file.getvalue()
     data_sig = hashlib.sha256(
-        snap_bytes + af_bytes + f"|{lookback_weeks}|{lead_time}|{cover_weeks}".encode("utf-8")
+        snap_bytes
+        + af_bytes
+        + price_bytes
+        + f"|{selected_material}|{selected_price}|{lookback_weeks}|{lead_time}|{cover_weeks}".encode("utf-8")
     ).hexdigest()
 
     prep_cache_key = "rl_prepared_dataset_cache"
     if st.session_state.get(f"{prep_cache_key}_sig") != data_sig:
-        with st.spinner("正在解析两份报表并筛选符合条件的物料…"):
+        with st.spinner("正在解析三份报表并筛选符合条件的物料…"):
             try:
                 prepared = _prepare_rl_dataset_cached(
                     snap_bytes,
                     snapshot_file.name,
                     af_bytes,
                     all_field_file.name,
+                    price_bytes,
+                    price_file.name,
+                    selected_material,
+                    selected_price,
                     lookback_weeks,
                     lead_time,
                     cover_weeks,
@@ -1273,7 +1364,8 @@ def render_rl_replenishment_page() -> None:
         f"历史周区间：{diag['历史周区间']}（共 {diag['周历史长度']} 周）｜"
         f"模拟训练区间：{diag['模拟训练周区间']}（含 {diag['有效到货评估周数']} 周有效到货评估）｜"
         f"对齐历史快照：{diag['对齐历史快照日期']}｜"
-        f"缺失历史快照剔除 {diag['缺失历史快照剔除数']:,} 个，周销量不完整剔除 {diag['周销量不完整剔除数']:,} 个。"
+        f"缺失历史快照剔除 {diag['缺失历史快照剔除数']:,} 个，周销量不完整剔除 {diag['周销量不完整剔除数']:,} 个，"
+        f"价格缺失/无效剔除 {diag['价格缺失或无效剔除数']:,} 个。"
     )
 
     if diag["最终纳入训练与预测物料数"] == 0:
@@ -1341,6 +1433,10 @@ def render_rl_replenishment_page() -> None:
     total_rl = float(pred_df["新算法下单量"].sum())
     total_diff = total_rl - total_formula
     total_pct = (total_diff / total_formula) if total_formula > 0 else float("nan")
+    total_formula_amt = float(pred_df["公式算法下单金额(USD)"].sum())
+    total_rl_amt = float(pred_df["新算法下单金额(USD)"].sum())
+    total_amt_diff = total_rl_amt - total_formula_amt
+    total_amt_pct = (total_amt_diff / total_formula_amt) if total_formula_amt > 0 else float("nan")
 
     st.markdown("### 3. 预测汇总与导出")
     k1, k2, k3, k4 = st.columns(4)
@@ -1351,6 +1447,14 @@ def render_rl_replenishment_page() -> None:
         "总下单量差异 (新-公式)",
         f"{total_diff:+,.0f}",
         delta=None if pd.isna(total_pct) else f"{total_pct:+.2%}",
+    )
+    a1, a2, a3 = st.columns(3)
+    a1.metric("公式算法总下单金额 (USD)", f"${total_formula_amt:,.0f}")
+    a2.metric("新算法总下单金额 (USD)", f"${total_rl_amt:,.0f}")
+    a3.metric(
+        "下单金额差异 (USD)",
+        f"${total_amt_diff:+,.0f}",
+        delta=None if pd.isna(total_amt_pct) else f"{total_amt_pct:+.2%}",
     )
 
     dl1, dl2 = st.columns([2, 1])
@@ -1387,10 +1491,14 @@ def render_rl_replenishment_page() -> None:
         st.dataframe(
             view_df.style.format(
                 {
+                    "单价(USD)": "{:,.2f}",
                     "公式算法下单量": "{:,.2f}",
                     "新算法下单量": "{:,.2f}",
                     "下单量差异(新-公式)": "{:+,.2f}",
                     "差异比例": "{:+.2%}",
+                    "公式算法下单金额(USD)": "{:,.2f}",
+                    "新算法下单金额(USD)": "{:,.2f}",
+                    "下单金额差异(USD)": "{:+,.2f}",
                     "当前可用库存": "{:,.2f}",
                     "在途+在产": "{:,.2f}",
                     "近32周周均销量": "{:,.2f}",
@@ -1424,6 +1532,9 @@ def render_rl_replenishment_page() -> None:
                     "新算法下单量": "{:,.2f}",
                     "下单量差异(新-公式)": "{:+,.2f}",
                     "差异比例": "{:+.2%}",
+                    "公式算法下单金额(USD)": "{:,.2f}",
+                    "新算法下单金额(USD)": "{:,.2f}",
+                    "下单金额差异(USD)": "{:+,.2f}",
                 },
                 na_rep="",
             ),
