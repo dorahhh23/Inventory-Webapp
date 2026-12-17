@@ -1496,6 +1496,48 @@ def render_rl_replenishment_page() -> None:
     total_amt_pct = (total_amt_diff / total_formula_amt) if total_formula_amt > 0 else float("nan")
 
     st.markdown("### 3. 预测汇总与导出")
+
+    # Show apples-to-apples 8-week valid evaluation comparison: Best RL Model vs Company Formula
+    rl_val = res.best_val_summary or {}
+    co_val = res.company_val_summary or {}
+    if rl_val and co_val:
+        best_iter = rl_val.get("best_iteration", "—")
+        rl_fr_n = float(rl_val.get("val_mean_FR_normal", 0.0))
+        co_fr_n = float(co_val.get("val_mean_FR_normal", 0.0))
+        rl_fr_p = float(rl_val.get("val_mean_FR_important", 0.0))
+        co_fr_p = float(co_val.get("val_mean_FR_important", 0.0))
+        rl_cap = float(rl_val.get("val_excess_capital", 0.0))
+        co_cap = float(co_val.get("val_excess_capital", 0.0))
+        cap_diff_pct = ((rl_cap - co_cap) / co_cap) if co_cap > 0 else float("nan")
+        rl_ls = float(rl_val.get("val_lost_sales_units", 0.0))
+        co_ls = float(co_val.get("val_lost_sales_units", 0.0))
+
+        st.markdown(f"#### 验证集 {res.config.valid_eval_weeks} 周有效到货对比（最终选定模型：第 {best_iter} 轮 vs 公司公式）")
+        v1, v2, v3, v4 = st.columns(4)
+        v1.metric(
+            f"普通物料 FR (目标≥{res.config.fr_target_normal:.0%})",
+            f"{rl_fr_n:.2%}",
+            delta=f"公司 {co_fr_n:.2%} ({(rl_fr_n - co_fr_n):+.2%})",
+        )
+        v2.metric(
+            f"重要物料 PA FR (目标≥{res.config.fr_target_important:.0%})",
+            f"{rl_fr_p:.2%}",
+            delta=f"公司 {co_fr_p:.2%} ({(rl_fr_p - co_fr_p):+.2%})",
+        )
+        v3.metric(
+            f"{res.config.valid_eval_weeks}周多余库存占资 (USD)",
+            f"${rl_cap:,.0f}",
+            delta=None if pd.isna(cap_diff_pct) else f"相对公司 {cap_diff_pct:+.2%}",
+            delta_color="inverse",
+        )
+        v4.metric(
+            f"{res.config.valid_eval_weeks}周缺货件数 (Lost Sales)",
+            f"{rl_ls:,.0f}",
+            delta=f"公司 {co_ls:,.0f} ({(rl_ls - co_ls):+,.0f})",
+            delta_color="inverse",
+        )
+
+    st.markdown("#### 本周预测补货下单对比（全量纳入物料）")
     k1, k2, k3, k4 = st.columns(4)
     k1.metric("预测物料数", f"{len(pred_df):,}")
     k2.metric("公式算法总下单量", f"{total_formula:,.0f}")

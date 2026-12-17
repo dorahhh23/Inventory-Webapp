@@ -168,6 +168,7 @@ class TrainingAndPredictionResult:
     group_summary_df: pd.DataFrame
     training_log_df: pd.DataFrame
     best_val_summary: Dict[str, Any]
+    company_val_summary: Dict[str, Any]
     diagnostics: Dict[str, Any]
     config: RLReplenishmentConfig
     checkpoint_bytes: bytes
@@ -1508,6 +1509,72 @@ def _evaluate_policy(
     }
 
 
+def _evaluate_company_formula(
+    skus: Sequence[SKUTrainingRecord],
+    start_idx: int,
+    end_idx: int,
+    median_log_price: float,
+    cfg: RLReplenishmentConfig,
+    lagrangian: LagrangianState,
+) -> Dict[str, float]:
+    """Evaluate the company's current replenishment formula on the exact same validation SKUs
+    and 8-week arrival-effective window for apples-to-apples FR & excess capital comparison."""
+    if not skus:
+        return {
+            "val_excess_capital": 0.0,
+            "val_lost_sales_units": 0.0,
+            "val_mean_FR_normal": 1.0,
+            "val_mean_FR_important": 1.0,
+        }
+
+    arrival_effective_start = start_idx + cfg.lead_time
+    total_excess_cap = 0.0
+    total_lost_sales = 0.0
+    fr_normal: List[float] = []
+    fr_important: List[float] = []
+
+    for sku in skus:
+        env = SingleSKUEnvironment(
+            sku=sku,
+            start_idx=start_idx,
+            end_idx=end_idx,
+            cfg=cfg,
+            median_log_price=median_log_price,
+            lagrangian=lagrangian,
+        )
+        obs = env.reset()
+        done = False
+        while not done:
+            week_idx = int(obs["week_idx"])
+            hist = sku.new_orders[: week_idx + 1]
+            order_x = _compute_company_formula_fallback(
+                new_orders=hist,
+                stock_grade=sku.stock_grade,
+                inventory_months=sku.inventory_months,
+                available_in_hold=float(obs["total_in_hold"]),
+                pipeline_sum=float(np.sum(obs["pipeline_arrivals"])),
+            )
+            obs, _, done, _ = env.step_with_order(order_x)
+
+        for rec in env.records:
+            if rec["week_idx"] < arrival_effective_start:
+                continue
+            total_excess_cap += float(rec["inventory_capital_excess"])
+            total_lost_sales += float(rec["lost_sales"])
+            if rec["new_orders"] > 0.0 and not math.isnan(rec["FR"]):
+                if sku.is_important == 1:
+                    fr_important.append(float(rec["FR"]))
+                else:
+                    fr_normal.append(float(rec["FR"]))
+
+    return {
+        "val_excess_capital": float(total_excess_cap),
+        "val_lost_sales_units": float(total_lost_sales),
+        "val_mean_FR_normal": float(np.mean(fr_normal)) if fr_normal else 1.0,
+        "val_mean_FR_important": float(np.mean(fr_important)) if fr_important else 1.0,
+    }
+
+
 def predict_next_week_orders(
     policy: ScenarioActorCritic,
     dataset: PreparedDataset,
@@ -1991,6 +2058,15 @@ def train_and_predict(
     if best_state_dict is not None:
         policy.load_state_dict(best_state_dict)
 
+    company_val_summary = _evaluate_company_formula(
+        skus=val_skus,
+        start_idx=dataset.start_week_idx,
+        end_idx=dataset.end_week_idx,
+        median_log_price=median_log_price,
+        cfg=cfg,
+        lagrangian=lagrangian,
+    )
+
     pred_df = predict_next_week_orders(
         policy=policy,
         dataset=dataset,
@@ -2009,6 +2085,7 @@ def train_and_predict(
             "median_log_price": median_log_price,
             "config": cfg,
             "best_val_summary": best_val_summary,
+            "company_val_summary": company_val_summary,
         },
         ckpt_buf,
     )
@@ -2019,6 +2096,7 @@ def train_and_predict(
         group_summary_df=group_df,
         training_log_df=pd.DataFrame(logs),
         best_val_summary=best_val_summary,
+        company_val_summary=company_val_summary,
         diagnostics=dict(dataset.diagnostics),
         config=cfg,
         checkpoint_bytes=ckpt_buf.getvalue(),
@@ -2176,7 +2254,9 @@ def export_rl_prediction_excel(result: TrainingAndPredictionResult) -> bytes:
         ]
     )
     for k, v in result.best_val_summary.items():
-        summary_rows.append((f"验证集最优_{k}", round(v, 4) if isinstance(v, float) else v))
+        summary_rows.append((f"最终RL模型(验证集8周)_{k}", round(v, 4) if isinstance(v, float) else v))
+    for k, v in result.company_val_summary.items():
+        summary_rows.append((f"公司公式基线(验证集8周)_{k}", round(v, 4) if isinstance(v, float) else v))
 
     summary_df = pd.DataFrame(summary_rows, columns=["项目", "数值"])
     _style_table(ws3, summary_df, percent_cols=set(), int_cols=set(), add_total_row=False)
