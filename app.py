@@ -1271,7 +1271,8 @@ def render_rl_replenishment_page() -> None:
     m_cols[4].metric("其中重要物料 (PA)", f"{diag['重要物料(PA)数']:,}")
     st.caption(
         f"历史周区间：{diag['历史周区间']}（共 {diag['周历史长度']} 周）｜"
-        f"模拟训练区间：{diag['模拟训练周区间']}｜对齐历史快照：{diag['对齐历史快照日期']}｜"
+        f"模拟训练区间：{diag['模拟训练周区间']}（含 {diag['有效到货评估周数']} 周有效到货评估）｜"
+        f"对齐历史快照：{diag['对齐历史快照日期']}｜"
         f"缺失历史快照剔除 {diag['缺失历史快照剔除数']:,} 个，周销量不完整剔除 {diag['周销量不完整剔除数']:,} 个。"
     )
 
@@ -1448,25 +1449,28 @@ def render_rl_replenishment_page() -> None:
                 st.plotly_chart(fig_rew, use_container_width=True)
             with c_right:
                 fig_fr = go.Figure()
-                if "train_mean_FR_normal" in log_df:
+                val_rows = log_df.dropna(subset=["val_mean_FR_normal"]) if "val_mean_FR_normal" in log_df else pd.DataFrame()
+                if not val_rows.empty:
                     fig_fr.add_trace(
                         go.Scatter(
-                            x=log_df["iteration"],
-                            y=log_df["train_mean_FR_normal"],
+                            x=val_rows["iteration"],
+                            y=val_rows["val_mean_FR_normal"],
                             mode="lines+markers",
-                            name="普通物料 FR",
+                            name="验证集普通物料 FR",
                         )
                     )
-                if "train_mean_FR_important" in log_df:
+                if "val_mean_FR_important" in val_rows and not val_rows.empty:
                     fig_fr.add_trace(
                         go.Scatter(
-                            x=log_df["iteration"],
-                            y=log_df["train_mean_FR_important"],
+                            x=val_rows["iteration"],
+                            y=val_rows["val_mean_FR_important"],
                             mode="lines+markers",
-                            name="重要物料 (PA) FR",
+                            name="验证集重要物料 (PA) FR",
                         )
                     )
-                fig_fr.update_layout(title="训练 Fill Rate 趋势", xaxis_title="Iteration", yaxis_title="FR", height=340)
+                fig_fr.add_hline(y=res.config.fr_target_normal, line_dash="dash", line_color="gray", annotation_text="普通目标")
+                fig_fr.add_hline(y=res.config.fr_target_important, line_dash="dot", line_color="steelblue", annotation_text="PA目标")
+                fig_fr.update_layout(title="验证集有效到货 Fill Rate 趋势", xaxis_title="Iteration", yaxis_title="FR", yaxis_range=[0, 1.05], height=340)
                 st.plotly_chart(fig_fr, use_container_width=True)
 
             with st.expander("查看完整训练日志"):

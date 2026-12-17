@@ -84,7 +84,7 @@ class RLReplenishmentConfig:
     num_iterations: int = 60
     skus_per_iter: int = 64
     eval_interval: int = 5
-    mask_unlanded_actions: bool = False
+    mask_unlanded_actions: bool = True
     device: str = "auto"
     seed: int = 42
 
@@ -322,11 +322,20 @@ def _build_initial_pipeline(
     raise ValueError(f"Unknown init_pipeline_mode: {mode}")
 
 
-def _find_matching_snapshot_date(
+def _resolve_snapshot_and_start_week(
     snapshot_dates: List[str],
-    target_week_label: str,
-) -> str:
-    target_iso = _parse_iso_week_label(target_week_label)
+    week_labels: List[str],
+    cfg: RLReplenishmentConfig,
+) -> Tuple[str, int]:
+    """Align simulation start_week_idx to the uploaded snapshot date so initial inventory matches
+    the timeline and enough landed weeks exist after lead_time."""
+    total_weeks = len(week_labels)
+    week_isos = [_parse_iso_week_label(w) for w in week_labels]
+
+    # Desired default start index if a multi-date snapshot archive is uploaded
+    preferred_start = min(cfg.lookback_weeks, max(0, total_weeks - cfg.lead_time - 8))
+    target_iso = week_isos[max(0, preferred_start - 1)]
+
     dated_iso: List[Tuple[Tuple[int, int], str]] = []
     for d in snapshot_dates:
         ts = pd.to_datetime(d, errors="coerce")
@@ -334,11 +343,30 @@ def _find_matching_snapshot_date(
             continue
         iso = ts.isocalendar()
         dated_iso.append(((int(iso.year), int(iso.week)), d))
+
     if not dated_iso:
-        return snapshot_dates[0] if snapshot_dates else "unknown"
+        fallback_start = max(0, total_weeks - cfg.lead_time - 8)
+        return (snapshot_dates[0] if snapshot_dates else "uploaded_snapshot"), fallback_start
+
     dated_iso.sort(key=lambda x: x[0])
-    candidates = [d for iso_pair, d in dated_iso if iso_pair <= target_iso]
-    return candidates[-1] if candidates else dated_iso[0][1]
+    # Pick the latest snapshot date <= preferred target week, else earliest available
+    candidates = [item for item in dated_iso if item[0] <= target_iso]
+    matched_iso, matched_date = candidates[-1] if candidates else dated_iso[0]
+
+    # Find the first week index in week_labels whose ISO week >= matched_iso
+    # (if snapshot is at weekend of week w, simulation starts at week w or w+1)
+    start_idx = 0
+    for idx, w_iso in enumerate(week_isos):
+        if w_iso >= matched_iso:
+            start_idx = idx
+            break
+    else:
+        start_idx = max(0, total_weeks - cfg.lead_time - 8)
+
+    # Ensure at least lead_time + 2 weeks of simulation if total_weeks permits
+    max_allowed_start = max(0, total_weeks - cfg.lead_time - 2)
+    start_idx = min(start_idx, max_allowed_start)
+    return matched_date, start_idx
 
 
 def _extract_stock_grade(stock_tier: str) -> str:
@@ -439,14 +467,12 @@ def prepare_dataset_from_uploads(
     weekly_cols = [x[3] for x in weekly_col_entries]
     total_weeks = len(week_labels)
 
-    if total_weeks < cfg.lookback_weeks + 2:
+    if total_weeks < cfg.lead_time + 3:
         raise ValueError(
-            f"周历史销量列仅有 {total_weeks} 周，少于所需的 lookback_weeks + 2 ({cfg.lookback_weeks + 2})。"
+            f"周历史销量列仅有 {total_weeks} 周，少于所需的 lead_time + 3 ({cfg.lead_time + 3})。"
         )
 
-    start_week_idx = cfg.lookback_weeks
     end_week_idx = total_weeks - 1
-    init_week_label = week_labels[max(0, start_week_idx - 1)]
 
     # --- Detect columns in File 1 (Historical Snapshot) ---
     sp_cols = list(snap_df.columns)
@@ -458,14 +484,17 @@ def prepare_dataset_from_uploads(
     sp_transit_col = _find_column(sp_cols, ["在途数量", "in_transit_quantity"], required=True)
     sp_prod_col = _find_column(sp_cols, ["在产数量", "in_production_quantity"], required=True)
 
-    # Filter snapshot to the matched snapshot date (or all rows if no date column)
+    # Filter snapshot to the matched snapshot date and align start_week_idx to it
     if sp_date_col is not None:
         raw_dates = [_clean(v) for v in snap_df[sp_date_col].tolist() if _clean(v)]
         unique_dates = sorted(set(raw_dates))
-        matched_snap_date = _find_matching_snapshot_date(unique_dates, init_week_label)
+        matched_snap_date, start_week_idx = _resolve_snapshot_and_start_week(
+            unique_dates, week_labels, cfg
+        )
         snap_subset = snap_df[snap_df[sp_date_col].map(_clean) == matched_snap_date].copy()
     else:
         matched_snap_date = "uploaded_snapshot"
+        start_week_idx = max(0, total_weeks - cfg.lead_time - 8)
         snap_subset = snap_df.copy()
 
     # Build lookup from File 1: material_code -> initial inventory state
@@ -631,6 +660,7 @@ def prepare_dataset_from_uploads(
         "周历史长度": total_weeks,
         "历史周区间": f"{week_labels[0]} ~ {week_labels[-1]}",
         "模拟训练周区间": f"{week_labels[start_week_idx]} ~ {week_labels[end_week_idx]}",
+        "有效到货评估周数": max(0, end_week_idx - (start_week_idx + cfg.lead_time) + 1),
         "对齐历史快照日期": matched_snap_date,
     }
 
@@ -864,7 +894,10 @@ class SingleSKUEnvironment:
         self.median_log_price = float(median_log_price)
         self.lagrangian = lagrangian
 
-        hist_slice = sku.new_orders[max(0, start_idx - cfg.lookback_weeks) : start_idx]
+        if start_idx > 0:
+            hist_slice = sku.new_orders[max(0, start_idx - cfg.lookback_weeks) : start_idx]
+        else:
+            hist_slice = sku.new_orders[: min(len(sku.new_orders), cfg.lookback_weeks)]
         self.baseline_weekly_demand = float(np.mean(hist_slice)) if len(hist_slice) > 0 else 0.0
 
         self.current_week_idx = start_idx
@@ -946,14 +979,23 @@ class SingleSKUEnvironment:
 
     def _build_observation(self, week_idx: int) -> Dict[str, Any]:
         hist_end = week_idx + 1
-        hist_start = hist_end - self.cfg.lookback_weeks
+        hist_start = max(0, hist_end - self.cfg.lookback_weeks)
+        raw_hist = self.sku.new_orders[hist_start:hist_end].copy()
+        if len(raw_hist) < self.cfg.lookback_weeks:
+            pad_len = self.cfg.lookback_weeks - len(raw_hist)
+            fill_val = float(np.mean(raw_hist)) if len(raw_hist) > 0 else 0.0
+            hist_window = np.concatenate(
+                [np.full(pad_len, fill_val, dtype=np.float64), raw_hist]
+            )
+        else:
+            hist_window = raw_hist
         return {
             "sku_id": self.sku.sku_id,
             "week_idx": week_idx,
             "week_label": self.sku.week_labels[week_idx],
             "is_important": self.sku.is_important,
             "unit_value": self.sku.unit_value,
-            "hist_new_orders": self.sku.new_orders[hist_start:hist_end].copy(),
+            "hist_new_orders": hist_window,
             "pipeline_arrivals": self.arrivals_schedule[
                 week_idx + 1 : week_idx + 1 + self.cfg.lead_time
             ].copy(),
@@ -1209,13 +1251,17 @@ def _evaluate_policy(
     device: torch.device,
 ) -> Dict[str, float]:
     policy.eval()
-    total_excess_cap = 0.0
-    total_lost_sales = 0.0
-    fr_normal: List[float] = []
-    fr_important: List[float] = []
+    if not skus:
+        return {
+            "val_excess_capital": 0.0,
+            "val_lost_sales_units": 0.0,
+            "val_mean_FR_normal": 1.0,
+            "val_mean_FR_important": 1.0,
+        }
 
-    for sku in skus:
-        env = SingleSKUEnvironment(
+    arrival_effective_start = start_idx + cfg.lead_time
+    envs = [
+        SingleSKUEnvironment(
             sku=sku,
             start_idx=start_idx,
             end_idx=end_idx,
@@ -1223,22 +1269,46 @@ def _evaluate_policy(
             median_log_price=median_log_price,
             lagrangian=lagrangian,
         )
-        obs = env.reset()
-        done = False
-        while not done:
-            seq_f, curr_f, d_scale = extract_state_features(obs, median_log_price)
-            seq_t = torch.from_numpy(seq_f).unsqueeze(0).to(device)
-            curr_t = torch.from_numpy(curr_f).unsqueeze(0).to(device)
-            with torch.no_grad():
-                act_t, _, _, _ = policy.get_action_and_value(seq_t, curr_t, deterministic=True)
+        for sku in skus
+    ]
+    obs_list = [env.reset() for env in envs]
+    active = [not env.done for env in envs]
+
+    while any(active):
+        active_indices = [i for i, is_act in enumerate(active) if is_act]
+        seq_batch = []
+        curr_batch = []
+        d_scales = []
+        for i in active_indices:
+            sf, cf, ds = extract_state_features(obs_list[i], median_log_price)
+            seq_batch.append(sf)
+            curr_batch.append(cf)
+            d_scales.append(ds)
+
+        seq_t = torch.from_numpy(np.asarray(seq_batch, dtype=np.float32)).to(device)
+        curr_t = torch.from_numpy(np.asarray(curr_batch, dtype=np.float32)).to(device)
+        with torch.no_grad():
+            act_t, _, _, _ = policy.get_action_and_value(seq_t, curr_t, deterministic=True)
+        act_np = act_t.cpu().numpy()
+
+        for b_idx, i in enumerate(active_indices):
             scenario = action_to_scenario_new_orders(
-                act_t.squeeze(0).cpu().numpy(),
-                d_scale,
+                act_np[b_idx],
+                d_scales[b_idx],
                 max_multiplier=cfg.max_demand_multiplier,
             )
-            obs, _, done, _ = env.step_with_scenario(scenario)
+            next_obs, _, done, _ = envs[i].step_with_scenario(scenario)
+            obs_list[i] = next_obs
+            active[i] = not done
 
+    total_excess_cap = 0.0
+    total_lost_sales = 0.0
+    fr_normal: List[float] = []
+    fr_important: List[float] = []
+    for sku, env in zip(skus, envs):
         for rec in env.records:
+            if rec["week_idx"] < arrival_effective_start:
+                continue
             total_excess_cap += float(rec["inventory_capital_excess"])
             total_lost_sales += float(rec["lost_sales"])
             if rec["new_orders"] > 0.0 and not math.isnan(rec["FR"]):
@@ -1434,7 +1504,94 @@ def train_and_predict(
         else:
             chosen_skus = train_skus
 
-        # --- Collect rollout (next-week reward, no pre-arrival zeroing) ---
+        # --- Collect batched rollout (next-week reward, no pre-arrival zeroing) ---
+        n_chosen = len(chosen_skus)
+        envs = [
+            SingleSKUEnvironment(
+                sku=sku,
+                start_idx=dataset.start_week_idx,
+                end_idx=dataset.end_week_idx,
+                cfg=cfg,
+                median_log_price=median_log_price,
+                lagrangian=lagrangian,
+            )
+            for sku in chosen_skus
+        ]
+        obs_list = [env.reset() for env in envs]
+        active = [not env.done for env in envs]
+
+        per_sku_seq: List[List[np.ndarray]] = [[] for _ in range(n_chosen)]
+        per_sku_curr: List[List[np.ndarray]] = [[] for _ in range(n_chosen)]
+        per_sku_act: List[List[np.ndarray]] = [[] for _ in range(n_chosen)]
+        per_sku_logp: List[List[float]] = [[] for _ in range(n_chosen)]
+        per_sku_val: List[List[float]] = [[] for _ in range(n_chosen)]
+        per_sku_rew: List[List[float]] = [[] for _ in range(n_chosen)]
+        per_sku_done: List[List[float]] = [[] for _ in range(n_chosen)]
+        per_sku_mask: List[List[float]] = [[] for _ in range(n_chosen)]
+
+        fr_normal_rollout: List[float] = []
+        fr_important_rollout: List[float] = []
+        ep_rewards = [0.0] * n_chosen
+        arrival_eff_start = dataset.start_week_idx + cfg.lead_time
+
+        policy.eval()
+        while any(active):
+            active_indices = [i for i, is_act in enumerate(active) if is_act]
+            seq_batch = []
+            curr_batch = []
+            d_scales = []
+            for i in active_indices:
+                sf, cf, ds = extract_state_features(obs_list[i], median_log_price)
+                seq_batch.append(sf)
+                curr_batch.append(cf)
+                d_scales.append(ds)
+
+            seq_t = torch.from_numpy(np.asarray(seq_batch, dtype=np.float32)).to(device)
+            curr_t = torch.from_numpy(np.asarray(curr_batch, dtype=np.float32)).to(device)
+            with torch.no_grad():
+                act_t, logp_t, _, val_t = policy.get_action_and_value(
+                    seq_t, curr_t, deterministic=False
+                )
+
+            act_np = act_t.cpu().numpy()
+            logp_np = logp_t.cpu().numpy()
+            val_np = val_t.cpu().numpy()
+
+            for b_idx, i in enumerate(active_indices):
+                decision_week_idx = int(obs_list[i]["week_idx"])
+                is_landed = (decision_week_idx + cfg.lead_time) <= dataset.end_week_idx
+                scenario = action_to_scenario_new_orders(
+                    act_np[b_idx],
+                    d_scales[b_idx],
+                    max_multiplier=cfg.max_demand_multiplier,
+                )
+                next_obs, reward, done, info = envs[i].step_with_scenario(scenario)
+                step_reward = float(reward)
+
+                per_sku_seq[i].append(seq_batch[b_idx])
+                per_sku_curr[i].append(curr_batch[b_idx])
+                per_sku_act[i].append(act_np[b_idx])
+                per_sku_logp[i].append(float(logp_np[b_idx]))
+                per_sku_val[i].append(float(val_np[b_idx]))
+                per_sku_rew[i].append(step_reward)
+                per_sku_done[i].append(1.0 if done else 0.0)
+                per_sku_mask[i].append(1.0 if is_landed else 0.0)
+                ep_rewards[i] += step_reward
+
+                if (
+                    info["week_idx"] >= arrival_eff_start
+                    and info["new_orders"] > 0.0
+                    and not math.isnan(info["FR"])
+                ):
+                    if chosen_skus[i].is_important == 1:
+                        fr_important_rollout.append(float(info["FR"]))
+                    else:
+                        fr_normal_rollout.append(float(info["FR"]))
+
+                obs_list[i] = next_obs
+                active[i] = not done
+
+        # Flatten episodes sequentially so GAE stays strictly per-episode
         seq_list: List[np.ndarray] = []
         curr_list: List[np.ndarray] = []
         act_list: List[np.ndarray] = []
@@ -1443,65 +1600,15 @@ def train_and_predict(
         rew_list: List[float] = []
         done_list: List[float] = []
         valid_mask_list: List[float] = []
-
-        fr_normal_rollout: List[float] = []
-        fr_important_rollout: List[float] = []
-        ep_rewards: List[float] = []
-
-        policy.eval()
-        for sku in chosen_skus:
-            env = SingleSKUEnvironment(
-                sku=sku,
-                start_idx=dataset.start_week_idx,
-                end_idx=dataset.end_week_idx,
-                cfg=cfg,
-                median_log_price=median_log_price,
-                lagrangian=lagrangian,
-            )
-            obs = env.reset()
-            done = False
-            ep_rew = 0.0
-
-            while not done:
-                decision_week_idx = int(obs["week_idx"])
-                is_landed = (decision_week_idx + cfg.lead_time) <= dataset.end_week_idx
-
-                seq_f, curr_f, d_scale = extract_state_features(obs, median_log_price)
-                seq_t = torch.from_numpy(seq_f).unsqueeze(0).to(device)
-                curr_t = torch.from_numpy(curr_f).unsqueeze(0).to(device)
-                with torch.no_grad():
-                    act_t, logp_t, _, val_t = policy.get_action_and_value(
-                        seq_t, curr_t, deterministic=False
-                    )
-
-                act_np = act_t.squeeze(0).cpu().numpy()
-                scenario = action_to_scenario_new_orders(
-                    act_np, d_scale, max_multiplier=cfg.max_demand_multiplier
-                )
-                next_obs, reward, done, info = env.step_with_scenario(scenario)
-
-                # Reward is computed directly from the next week onward
-                step_reward = float(reward)
-
-                seq_list.append(seq_f)
-                curr_list.append(curr_f)
-                act_list.append(act_np)
-                logp_list.append(float(logp_t.item()))
-                val_list.append(float(val_t.item()))
-                rew_list.append(step_reward)
-                done_list.append(1.0 if done else 0.0)
-                valid_mask_list.append(1.0 if is_landed else 0.0)
-                ep_rew += step_reward
-
-                if info["new_orders"] > 0.0 and not math.isnan(info["FR"]):
-                    if sku.is_important == 1:
-                        fr_important_rollout.append(float(info["FR"]))
-                    else:
-                        fr_normal_rollout.append(float(info["FR"]))
-
-                obs = next_obs
-
-            ep_rewards.append(ep_rew)
+        for i in range(n_chosen):
+            seq_list.extend(per_sku_seq[i])
+            curr_list.extend(per_sku_curr[i])
+            act_list.extend(per_sku_act[i])
+            logp_list.extend(per_sku_logp[i])
+            val_list.extend(per_sku_val[i])
+            rew_list.extend(per_sku_rew[i])
+            done_list.extend(per_sku_done[i])
+            valid_mask_list.extend(per_sku_mask[i])
 
         # Compute GAE
         n = len(rew_list)
